@@ -321,8 +321,12 @@ pub fn run(
     // (when it tracks the mouse) or local copy-mode selection. Inactive
     // it is a pass-through, so keystrokes see zero added latency.
     let mut mouse_decoder = mouse::Decoder::new();
-    // Tracking mask currently applied to the outer terminal (None = not yet).
-    let mut applied_mouse: Option<u8> = None;
+    // Tracking mask + SGR-Pixels currently applied to the outer terminal
+    // (None = not yet synced).
+    let mut applied_mouse: Option<(u8, bool)> = None;
+    // Outer cell/window pixel size (CSI 14t/16t), used for 1016 hit-tests
+    // and reported to the server for pane XTWINOPS answers.
+    let mut pixel_geo: Option<PixelGeo> = None;
     // Mouse reporting policy: config mode + Ctrl-A m / [M]-click override
     // + the auto_enable sticky latch.
     let mut mouse_ctl = MouseCtl {
@@ -344,6 +348,21 @@ pub fn run(
     let mut probe_leftover = Vec::new();
     let mut osc_probe = OscProbe::default();
     report_outer_term_palette(&mut stream, &mut probe_leftover, &mut osc_probe)?;
+    input_filter.inject(&probe_leftover);
+    // CSI 14t/16t → server answers pane XTWINOPS (terminal-browser sizing).
+    probe_leftover.clear();
+    if let Some(geo) = probe_outer_pixel_geometry(&mut probe_leftover) {
+        pixel_geo = Some(geo);
+        if negotiated_proto >= proto::PROTO_PIXEL_GEO {
+            let msg = proto::encode_client(&ClientMsg::TermPixelGeometry {
+                cell_w: geo.cell_w,
+                cell_h: geo.cell_h,
+                win_w: geo.win_w,
+                win_h: geo.win_h,
+            });
+            proto::send(&mut stream, &msg)?;
+        }
+    }
     input_filter.inject(&probe_leftover);
 
     // Create the local window view (composite grid + per-pane state) + renderer.
@@ -567,6 +586,17 @@ pub fn run(
                         grid.mark_all_dirty();
                         graphics_images.clear();
                         let _ = send_cmd(&mut stream, &ClientMsg::Refresh);
+                        if let Some(geo) = pixel_geo
+                            && negotiated_proto >= proto::PROTO_PIXEL_GEO
+                        {
+                            let msg = proto::encode_client(&ClientMsg::TermPixelGeometry {
+                                cell_w: geo.cell_w,
+                                cell_h: geo.cell_h,
+                                win_w: geo.win_w,
+                                win_h: geo.win_h,
+                            });
+                            let _ = proto::send(&mut stream, &msg);
+                        }
                         // Brief flash that we are back.
                         flash_msg = Some("reconnected".to_string());
                         flash_deadline =
@@ -694,10 +724,19 @@ pub fn run(
                 // repaint per motion event is what made selection flicker.
                 let mut redraw_cm = false;
                 for ev in &mouse_events {
+                    // Map SGR-Pixels coords back to cells for UI hit-tests.
+                    let (cell_x, cell_y) = match (grid.mouse_pixels, pixel_geo) {
+                        (true, Some(g)) if g.cell_w > 0 && g.cell_h > 0 => {
+                            let cx = ((ev.x.saturating_sub(1) as usize) / g.cell_w as usize) + 1;
+                            let cy = ((ev.y.saturating_sub(1) as usize) / g.cell_h as usize) + 1;
+                            (cx as u16, cy as u16)
+                        }
+                        _ => (ev.x, ev.y),
+                    };
                     // The status bar row is lrmux's own UI — clicks there
                     // never reach the pane (the bounds check below already
                     // drops them), so handling them here is passthrough-safe.
-                    if ev.y as usize == term_rows {
+                    if cell_y as usize == term_rows {
                         if ev.is_wheel() {
                             // Wheel on the bar cycles windows, tmux-style.
                             let msg = if ev.is_wheel_up() {
@@ -710,7 +749,7 @@ pub fn run(
                             // The [M] control occupies the last 3 columns —
                             // a click there forces reporting off (clicks
                             // then can't reach us; Ctrl-A m re-enables).
-                            if ev.x as usize + 2 >= term_cols && term_cols >= 8 {
+                            if cell_x as usize + 2 >= term_cols && term_cols >= 8 {
                                 mouse_ctl.ovr = MouseOverride::ForceOff;
                                 flash_msg = Some("mouse off — Ctrl-A m to re-enable".to_string());
                                 flash_deadline = Some(
@@ -728,7 +767,7 @@ pub fn run(
                             // Left press on a window entry switches to it.
                             if let Some(&(_, _, idx)) = status_spans
                                 .iter()
-                                .find(|&&(s, e, _)| ev.x >= s && ev.x < e)
+                                .find(|&&(s, e, _)| cell_x >= s && cell_x < e)
                             {
                                 send_cmd(&mut stream, &ClientMsg::SelectWindow { index: idx })?;
                             }
@@ -743,14 +782,34 @@ pub fn run(
                         if ev.is_motion() && grid.mouse_tracking & 0b110 == 0 {
                             continue;
                         }
-                        if ev.x == 0
-                            || ev.x as usize > grid.cols()
-                            || ev.y == 0
-                            || ev.y as usize > grid.rows().min(view_rows)
-                        {
+                        let in_pane = if grid.mouse_pixels {
+                            match pixel_geo {
+                                Some(g) if g.cell_w > 0 && g.cell_h > 0 => {
+                                    let max_x = grid.cols() as u32 * g.cell_w as u32;
+                                    let max_y = grid.rows().min(view_rows) as u32 * g.cell_h as u32;
+                                    ev.x > 0
+                                        && (ev.x as u32) <= max_x
+                                        && ev.y > 0
+                                        && (ev.y as u32) <= max_y
+                                }
+                                // No cell size yet — forward and let the
+                                // child decide (better than dropping).
+                                _ => ev.x > 0 && ev.y > 0,
+                            }
+                        } else {
+                            ev.x > 0
+                                && ev.x as usize <= grid.cols()
+                                && ev.y > 0
+                                && ev.y as usize <= grid.rows().min(view_rows)
+                        };
+                        if !in_pane {
                             continue; // status bar / filler region
                         }
-                        let data = mouse::encode_report(grid.mouse_fmt, ev);
+                        // Outer 1016 is only enabled when the child asked
+                        // for pixels, so coords already match; SGR wire
+                        // shape either way (fmt 6).
+                        let fmt = if grid.mouse_pixels { 6 } else { grid.mouse_fmt };
+                        let data = mouse::encode_report(fmt, ev);
                         let msg = proto::encode_client(&ClientMsg::PaneInput { data });
                         proto::send(&mut stream, &msg)?;
                         continue;
@@ -834,9 +893,9 @@ pub fn run(
                         {
                             let before = (cm.vrow, cm.vcol, cm.viewport_top);
                             let total = grid.scrollback.len() + grid.rows();
-                            cm.vrow =
-                                (cm.viewport_top + ev.y.saturating_sub(1) as usize).min(total - 1);
-                            cm.vcol = (ev.x.saturating_sub(1) as usize).min(grid.cols() - 1);
+                            cm.vrow = (cm.viewport_top + cell_y.saturating_sub(1) as usize)
+                                .min(total - 1);
+                            cm.vcol = (cell_x.saturating_sub(1) as usize).min(grid.cols() - 1);
                             cm.ensure_cursor_visible(view_rows);
                             // Skip the redraw when the motion stayed inside
                             // the same cell — nothing changed on screen.
@@ -864,9 +923,9 @@ pub fn run(
                         // pending anchor (and any selection if in copy mode).
                         if let Some(cm) = copy_mode.as_mut() {
                             cm.selection_start = None;
-                            cm.vrow = (cm.viewport_top + ev.y.saturating_sub(1) as usize)
+                            cm.vrow = (cm.viewport_top + cell_y.saturating_sub(1) as usize)
                                 .min(grid.scrollback.len() + grid.rows() - 1);
-                            cm.vcol = (ev.x.saturating_sub(1) as usize).min(grid.cols() - 1);
+                            cm.vcol = (cell_x.saturating_sub(1) as usize).min(grid.cols() - 1);
                             cm.ensure_cursor_visible(view_rows);
                             redraw_cm = true;
                         }
@@ -877,7 +936,7 @@ pub fn run(
                     // copy mode; release without drag = plain click).
                     // Left button only.
                     if ev.cb & 3 == 0 {
-                        mouse_anchor = Some((ev.x, ev.y));
+                        mouse_anchor = Some((cell_x, cell_y));
                     }
                 }
                 // Apply copy-mode exit/copy triggered by the mouse.
@@ -1566,6 +1625,9 @@ pub fn run(
                             }
                         }
                         ServerMsg::PaneExit { .. } => {
+                            // Graceful server/session teardown — exit cleanly;
+                            // do not enter the reconnect overlay on the
+                            // EOF that follows.
                             exit_reason = Some("session ended (last pane exited)".to_string());
                             ended = true;
                             break;
@@ -1718,7 +1780,7 @@ pub fn run(
                 );
                 // Render once per socket batch instead of once per frame —
                 // during a burst many GridUpdates arrive in a single read.
-                if needs_render && exit_reason.is_none() {
+                if needs_render && exit_reason.is_none() && !ended {
                     client_trace_msg(
                         "EVT",
                         &format!("render cur={};{}", grid.cursor_row, grid.cursor_col),
@@ -1741,7 +1803,10 @@ pub fn run(
                     }
                 }
             } else if last == 0 {
-                // Server closed the connection (EOF) — enter reconnect overlay.
+                // Server closed the connection (EOF).
+                if ended {
+                    break;
+                }
                 begin_reconnect(
                     &mut reconnect,
                     &mut copy_mode,
@@ -1753,6 +1818,9 @@ pub fn run(
             } else {
                 let err = io::Error::last_os_error();
                 if err.kind() != io::ErrorKind::WouldBlock {
+                    if ended {
+                        break;
+                    }
                     begin_reconnect(
                         &mut reconnect,
                         &mut copy_mode,
@@ -1763,6 +1831,12 @@ pub fn run(
                     continue;
                 }
             }
+        }
+
+        // PaneExit already decided we're done — leave before a trailing
+        // POLLHUP/EOF can open the reconnect overlay.
+        if ended {
+            break;
         }
 
         if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
@@ -1860,11 +1934,16 @@ struct ClientImage {
     data: Vec<u8>,
 }
 
+/// How many recent reconnect errors the overlay keeps (and always
+/// reserves vertical space for, so the box doesn't jump).
+const RECONNECT_ERROR_SLOTS: usize = 5;
+
 /// In-process reconnect overlay state after transport loss.
 struct ReconnectState {
     since: std::time::Instant,
     attempt: u32,
     next_at: std::time::Instant,
+    /// Newest at the back; each entry already includes an HH:MM:SS prefix.
     last_errors: std::collections::VecDeque<String>,
     reason: String,
 }
@@ -1882,11 +1961,34 @@ impl ReconnectState {
     }
 
     fn push_error(&mut self, err: String) {
-        if self.last_errors.len() >= 3 {
+        let stamp = {
+            // Local wall clock — enough to order retries visually.
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            // Approximate local HH:MM:SS via UTC offset is fine for a
+            // reconnect UI; prefer libc localtime when available.
+            reconnect_hhmmss(t)
+        };
+        if self.last_errors.len() >= RECONNECT_ERROR_SLOTS {
             self.last_errors.pop_front();
         }
-        self.last_errors.push_back(err);
+        self.last_errors.push_back(format!("[{stamp}] {err}"));
     }
+}
+
+fn reconnect_hhmmss(unix_secs: u64) -> String {
+    // Use local time via libc so the stamp matches the user's clock.
+    let tt = unix_secs as libc::time_t;
+    let tm = unsafe {
+        let mut out: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&tt, &mut out).is_null() {
+            return format!("{unix_secs}");
+        }
+        out
+    };
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
 fn begin_reconnect(
@@ -2013,6 +2115,8 @@ fn render_reconnect_overlay(
         .next_at
         .saturating_duration_since(std::time::Instant::now())
         .as_secs();
+    // Fixed layout: title, target, stats, reason, N error slots, hint.
+    // Empty error slots keep the box height stable across retries.
     let mut lines: Vec<String> = vec![
         "Connection lost".to_string(),
         target,
@@ -2022,9 +2126,15 @@ fn render_reconnect_overlay(
         ),
         rc.reason.clone(),
     ];
-    for e in &rc.last_errors {
-        lines.push(format!("• {e}"));
+    let err_start = lines.len();
+    for i in 0..RECONNECT_ERROR_SLOTS {
+        if let Some(e) = rc.last_errors.get(i) {
+            lines.push(format!("• {e}"));
+        } else {
+            lines.push(String::new());
+        }
     }
+    let hint_idx = lines.len();
     lines.push("q / Esc / Ctrl-C to quit".to_string());
 
     let box_w = lines
@@ -2034,10 +2144,12 @@ fn render_reconnect_overlay(
         .unwrap_or(20)
         .min(term_cols.saturating_sub(4))
         .max(24);
+    // Content rows + top/bottom borders.
     let box_h = lines.len() + 2;
-    let top = view_rows.saturating_sub(box_h) / 2;
+    let top = view_rows.saturating_sub(box_h) / 2; // 0-based first row
     let left = term_cols.saturating_sub(box_w + 2) / 2;
     let horiz = "─".repeat(box_w);
+    // 1-based: top border, then content, then bottom border with no gap.
     write!(
         stdout,
         "\x1b[{};{}H\x1b[0;1;37;44m┌{}┐\x1b[0m",
@@ -2052,8 +2164,10 @@ fn render_reconnect_overlay(
         }
         let style = if i == 0 {
             "\x1b[1;37;44m"
-        } else if i == lines.len() - 1 {
+        } else if i == hint_idx {
             "\x1b[0;36;44m"
+        } else if i >= err_start && i < hint_idx && !line.is_empty() {
+            "\x1b[0;33;44m"
         } else {
             "\x1b[0;37;44m"
         };
@@ -2067,7 +2181,7 @@ fn render_reconnect_overlay(
     write!(
         stdout,
         "\x1b[{};{}H\x1b[0;1;37;44m└{}┘\x1b[0m",
-        top + 1 + box_h,
+        top + box_h, // was top+1+box_h → blank gap above the bottom border
         left + 1,
         horiz
     )?;
@@ -3132,30 +3246,40 @@ fn desired_mouse_mask(ctl: &mut MouseCtl, grid: &Grid, local: bool) -> u8 {
 /// scrollback and selection — lrmux never interprets the wheel.
 /// Returns true when the applied mask changed (status bar repaint).
 fn sync_mouse_modes(
-    applied: &mut Option<u8>,
+    applied: &mut Option<(u8, bool)>,
     grid: &Grid,
     decoder: &mut mouse::Decoder,
     local: bool,
     ctl: &mut MouseCtl,
 ) -> bool {
     let desired = desired_mouse_mask(ctl, grid, local);
-    if *applied == Some(desired) {
+    let pixels = desired != 0 && grid.mouse_pixels;
+    if *applied == Some((desired, pixels)) {
         return false;
     }
     let mut stdout = client_stdout();
     let _ = stdout.write_all(mouse::terminal_teardown().as_bytes());
     if desired != 0 {
-        let _ = stdout.write_all(mouse::terminal_setup(desired).as_bytes());
+        let _ = stdout.write_all(mouse::terminal_setup(desired, pixels).as_bytes());
     }
     let _ = stdout.flush();
-    *applied = Some(desired);
+    *applied = Some((desired, pixels));
     decoder.set_active(desired != 0);
     true
 }
 
 /// Whether outer-terminal mouse reports can currently reach us.
-fn mouse_reporting_on(applied: Option<u8>) -> bool {
-    applied.unwrap_or(0) != 0
+fn mouse_reporting_on(applied: Option<(u8, bool)>) -> bool {
+    applied.map(|(m, _)| m).unwrap_or(0) != 0
+}
+
+/// Outer-TTY pixel geometry from CSI 14t/16t.
+#[derive(Debug, Clone, Copy)]
+struct PixelGeo {
+    cell_w: u16,
+    cell_h: u16,
+    win_w: u16,
+    win_h: u16,
 }
 
 /// Paint the `[M]`/`[m]` mouse-reporting indicator at the status bar's
@@ -3213,7 +3337,7 @@ fn restore_after_overlay(
     status_text: &str,
     term_rows: usize,
     term_cols: usize,
-    applied_mouse: Option<u8>,
+    applied_mouse: Option<(u8, bool)>,
     stream: &mut ipc::ConnStream,
 ) -> io::Result<()> {
     renderer.invalidate();
@@ -3554,6 +3678,148 @@ pub(crate) fn report_outer_term_palette(
     }
     let msg = proto::encode_client(&ClientMsg::TermPalette { fg, bg });
     proto::send(stream, &msg)
+}
+
+/// Probe CSI 14t (window px) + CSI 16t (cell px) on the outer TTY.
+/// Returns geometry when at least the cell size is known.
+fn probe_outer_pixel_geometry(extra_input: &mut Vec<u8>) -> Option<PixelGeo> {
+    // Both queries in one write; wait once for replies.
+    let query = b"\x1b[14t\x1b[16t";
+    let mut buf = Vec::new();
+    // Prefer stdio (already raw in interactive attach).
+    if write_and_read_xtwinops(libc::STDIN_FILENO, libc::STDOUT_FILENO, query, &mut buf)
+        && let Some(geo) = parse_xtwinops_replies(&buf, extra_input)
+    {
+        return Some(geo);
+    }
+    // /dev/tty fallback (same as OSC probe).
+    let fd = unsafe { libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+    if fd >= 0 {
+        struct TtyFd(i32);
+        impl Drop for TtyFd {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+        let tty = TtyFd(fd);
+        buf.clear();
+        if write_and_read_xtwinops(tty.0, tty.0, query, &mut buf)
+            && let Some(geo) = parse_xtwinops_replies(&buf, extra_input)
+        {
+            return Some(geo);
+        }
+    }
+    None
+}
+
+fn write_and_read_xtwinops(in_fd: i32, out_fd: i32, query: &[u8], buf: &mut Vec<u8>) -> bool {
+    let n = unsafe { libc::write(out_fd, query.as_ptr() as *const _, query.len()) };
+    if n < 0 {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + OSC_REPLY_TIMEOUT;
+    let mut tmp = [0u8; 256];
+    while std::time::Instant::now() < deadline {
+        let mut pfd = libc::pollfd {
+            fd: in_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let remain = deadline.saturating_duration_since(std::time::Instant::now());
+        let ms = remain.as_millis().min(i32::MAX as u128) as i32;
+        let pr = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if pr <= 0 {
+            break;
+        }
+        let rn = unsafe { libc::read(in_fd, tmp.as_mut_ptr() as *mut _, tmp.len()) };
+        if rn > 0 {
+            buf.extend_from_slice(&tmp[..rn as usize]);
+            // Got both reply kinds or enough data to parse.
+            if buf.windows(3).any(|w| w == b"[4;") && buf.windows(3).any(|w| w == b"[6;") {
+                break;
+            }
+            if buf.len() > 128 {
+                break;
+            }
+        } else if rn == 0 {
+            break;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::WouldBlock
+                && err.kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+    }
+    !buf.is_empty()
+}
+
+/// Pull CSI 4;h;w t and CSI 6;ch;cw t out of a probe buffer; leftover
+/// bytes (keystrokes) go to `extra_input`.
+fn parse_xtwinops_replies(buf: &[u8], extra_input: &mut Vec<u8>) -> Option<PixelGeo> {
+    let mut cell_w = 0u16;
+    let mut cell_h = 0u16;
+    let mut win_w = 0u16;
+    let mut win_h = 0u16;
+    let mut i = 0;
+    while i < buf.len() {
+        if buf[i] == 0x1b && i + 1 < buf.len() && buf[i + 1] == b'[' {
+            // Scan for final `t`.
+            let mut j = i + 2;
+            while j < buf.len() && buf[j] != b't' {
+                let b = buf[j];
+                if !b.is_ascii_digit() && b != b';' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < buf.len() && buf[j] == b't' {
+                let params = std::str::from_utf8(&buf[i + 2..j]).unwrap_or("");
+                let parts: Vec<u16> = params.split(';').filter_map(|s| s.parse().ok()).collect();
+                if parts.len() >= 3 {
+                    match parts[0] {
+                        4 => {
+                            win_h = parts[1];
+                            win_w = parts[2];
+                        }
+                        6 => {
+                            cell_h = parts[1];
+                            cell_w = parts[2];
+                        }
+                        _ => extra_input.extend_from_slice(&buf[i..=j]),
+                    }
+                } else {
+                    extra_input.extend_from_slice(&buf[i..=j]);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        extra_input.push(buf[i]);
+        i += 1;
+    }
+    if cell_w == 0 || cell_h == 0 {
+        return None;
+    }
+    // If 14t was missing, derive a window size from cells × terminal size.
+    if win_w == 0 || win_h == 0 {
+        let (rows, cols) = terminal::get_size();
+        win_w = (cols as u32)
+            .saturating_mul(cell_w as u32)
+            .min(u32::from(u16::MAX)) as u16;
+        win_h = (rows as u32)
+            .saturating_mul(cell_h as u32)
+            .min(u32::from(u16::MAX)) as u16;
+    }
+    Some(PixelGeo {
+        cell_w,
+        cell_h,
+        win_w,
+        win_h,
+    })
 }
 
 /// Query the outer terminal's OSC 10 (fg) or 11 (bg) color.
