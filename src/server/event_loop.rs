@@ -1886,12 +1886,12 @@ pub fn run(
                                                             &sessions, &clients, si, wi, term_fg,
                                                             term_bg,
                                                         );
-                                                        let pane =
-                                                            sessions[si].windows[wi].pane();
+                                                        let pane = sessions[si].windows[wi].pane();
                                                         let header =
                                                             super::capture::CaptureHeaderInfo {
-                                                                server: crate::server::server_name()
-                                                                    .to_string(),
+                                                                server: crate::server::server_name(
+                                                                )
+                                                                .to_string(),
                                                                 session: sessions[si].name.clone(),
                                                                 window_index: wi,
                                                                 window_name: sessions[si].windows

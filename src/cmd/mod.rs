@@ -196,8 +196,7 @@ pub fn parse_capture_opts(args: &[String], parsed: &ParsedCmd) -> CaptureOpts {
 
     let start_raw = capture_line_flag(args, parsed, 'S', "S");
     let end_raw = capture_line_flag(args, parsed, 'E', "E");
-    let want_history =
-        parsed.has("scrollback") || start_raw.is_some() || end_raw.is_some();
+    let want_history = parsed.has("scrollback") || start_raw.is_some() || end_raw.is_some();
 
     let history = if want_history {
         crate::server::CaptureHistory::Range {
@@ -216,9 +215,7 @@ pub fn parse_capture_opts(args: &[String], parsed: &ParsedCmd) -> CaptureOpts {
 
 /// Backward-compatible helper: true when history is not visible-only.
 pub fn capture_includes_scrollback(args: &[String], parsed: &ParsedCmd) -> bool {
-    !parse_capture_opts(args, parsed)
-        .history
-        .is_visible_only()
+    !parse_capture_opts(args, parsed).history.is_visible_only()
 }
 
 fn capture_line_flag(
@@ -232,23 +229,28 @@ fn capture_line_flag(
     // (`-S -200`). `parse_flags` treats values that start with `-` as
     // new flags, so `parsed.get("S")` is often "" for `-S -200`.
     for (i, a) in args.iter().enumerate() {
-        if let Some(rest) = a.strip_prefix(&prefix) {
-            if !rest.is_empty() && (rest == "-" || rest.parse::<i64>().is_ok()) {
-                return Some(rest.to_string());
-            }
+        if let Some(rest) = a.strip_prefix(&prefix)
+            && !rest.is_empty()
+            && (rest == "-" || rest.parse::<i64>().is_ok())
+        {
+            return Some(rest.to_string());
         }
         if a == &prefix {
-            if let Some(next) = args.get(i + 1) {
-                if next.as_str() == "-" || next.parse::<i64>().is_ok() {
-                    return Some(next.clone());
-                }
+            if let Some(next) = args.get(i + 1)
+                && (next.as_str() == "-" || next.parse::<i64>().is_ok())
+            {
+                return Some(next.clone());
             }
             // Bare `-S` / `-E` with no usable value → open end.
             return Some("-".into());
         }
     }
     if let Some(v) = parsed.get(key) {
-        return Some(if v.is_empty() { "-".into() } else { v.to_string() });
+        return Some(if v.is_empty() {
+            "-".into()
+        } else {
+            v.to_string()
+        });
     }
     None
 }
@@ -262,11 +264,9 @@ fn parse_capture_line(raw: Option<&str>, is_start: bool) -> i32 {
                 i32::MAX
             }
         }
-        Some(s) => s.parse::<i32>().unwrap_or(if is_start {
-            i32::MIN
-        } else {
-            i32::MAX
-        }),
+        Some(s) => s
+            .parse::<i32>()
+            .unwrap_or(if is_start { i32::MIN } else { i32::MAX }),
     }
 }
 
@@ -1630,13 +1630,7 @@ mod tests {
             &args(&["-S", "10", "-E", "-1"]),
             &parse_flags(&args(&["-S", "10", "-E", "-1"])),
         );
-        assert_eq!(
-            range.history,
-            CaptureHistory::Range {
-                start: 10,
-                end: -1
-            }
-        );
+        assert_eq!(range.history, CaptureHistory::Range { start: 10, end: -1 });
 
         let hdr = parse_capture_opts(&args(&["-H"]), &parse_flags(&args(&["-H"])));
         assert!(hdr.include_headers);

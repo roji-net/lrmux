@@ -1327,9 +1327,11 @@ fn run() -> io::Result<()> {
             format,
             colors,
             capture,
-            print,
-            clipboard,
-            file.as_deref(),
+            CaptureDest {
+                print,
+                clipboard,
+                file: file.as_deref(),
+            },
         ),
         CliAction::SendKeys {
             server,
@@ -2097,6 +2099,13 @@ fn resolve_cli_session(target: &cmd::Target) -> Option<String> {
         .or_else(|| std::env::var("LRMUX_SESSION").ok())
 }
 
+/// Where `capture-pane` should emit the rendered text.
+struct CaptureDest<'a> {
+    print: bool,
+    clipboard: bool,
+    file: Option<&'a str>,
+}
+
 /// CLI: capture the content of a pane.
 ///
 /// Output destinations:
@@ -2109,9 +2118,7 @@ fn cli_capture_window(
     format: crate::server::CaptureFormat,
     colors: bool,
     capture: cmd::CaptureOpts,
-    print: bool,
-    clipboard: bool,
-    file: Option<&str>,
+    dest: CaptureDest<'_>,
 ) -> io::Result<()> {
     let target = parse_cli_target(raw_target);
     let server_name = resolve_cli_server(server_flag, target.server.as_deref())?;
@@ -2147,17 +2154,17 @@ fn cli_capture_window(
         }
     })?;
 
-    let to_stdout = print || (file.is_none() && !clipboard);
+    let to_stdout = dest.print || (dest.file.is_none() && !dest.clipboard);
     if to_stdout {
         print!("{content}");
         if !content.ends_with('\n') {
             println!();
         }
     }
-    if let Some(path) = file {
+    if let Some(path) = dest.file {
         std::fs::write(path, &content)?;
     }
-    if clipboard && !client::copy_mode::copy_to_clipboard(&content) {
+    if dest.clipboard && !client::copy_mode::copy_to_clipboard(&content) {
         return Err(io::Error::other(
             "clipboard: no pbcopy/wl-copy/xclip/xsel found",
         ));

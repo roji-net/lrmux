@@ -7,7 +7,7 @@ mod session;
 mod state;
 mod window;
 
-pub use capture::{CaptureFormat, CaptureHeaderInfo, CaptureHistory};
+pub use capture::{CaptureFormat, CaptureHistory};
 
 use std::io;
 use std::path::Path;

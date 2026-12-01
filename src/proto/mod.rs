@@ -723,11 +723,7 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             //   kind 2: flags + start/end i32 (bit0 = headers, bit1 = history range)
             let want_history = *history_mode != 0;
             let want_headers = *include_headers;
-            if want_history
-                && !want_headers
-                && *line_start == i32::MIN
-                && *line_end == i32::MAX
-            {
+            if want_history && !want_headers && *line_start == i32::MIN && *line_end == i32::MAX {
                 payload.push(1);
             } else if want_history || want_headers {
                 payload.push(2);

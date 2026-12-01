@@ -153,17 +153,18 @@ pub fn render_pane(
             }
         }
     };
-    if include_headers && !matches!(format, CaptureFormat::Html) {
-        if let Some(info) = header {
-            let mut out = format_capture_header(info, history, rows.len());
-            if !body.is_empty() {
-                out.push_str(&body);
-                if !body.ends_with('\n') {
-                    out.push('\n');
-                }
+    if include_headers
+        && !matches!(format, CaptureFormat::Html)
+        && let Some(info) = header
+    {
+        let mut out = format_capture_header(info, history, rows.len());
+        if !body.is_empty() {
+            out.push_str(&body);
+            if !body.ends_with('\n') {
+                out.push('\n');
             }
-            return out;
         }
+        return out;
     }
     body
 }
@@ -266,7 +267,10 @@ fn collect_rows(pane: &Pane, history: CaptureHistory) -> Vec<Vec<Cell>> {
                 }
             }
             let (lo, hi) = resolve_line_range(all.len(), start, end);
-            all.into_iter().skip(lo).take(hi.saturating_sub(lo)).collect()
+            all.into_iter()
+                .skip(lo)
+                .take(hi.saturating_sub(lo))
+                .collect()
         }
     };
     while out.last().map(|r| r.is_empty()).unwrap_or(false) {
@@ -280,8 +284,8 @@ pub fn resolve_line_range(total: usize, start: i32, end: i32) -> (usize, usize) 
     if total == 0 {
         return (0, 0);
     }
-    let lo = resolve_line_index(total, start, true);
-    let hi_incl = resolve_line_index(total, end, false);
+    let lo = resolve_line_index(total, start);
+    let hi_incl = resolve_line_index(total, end);
     let hi = hi_incl.saturating_add(1).min(total);
     if lo >= hi {
         (lo.min(total), lo.min(total))
@@ -290,7 +294,7 @@ pub fn resolve_line_range(total: usize, start: i32, end: i32) -> (usize, usize) 
     }
 }
 
-fn resolve_line_index(total: usize, spec: i32, is_start: bool) -> usize {
+fn resolve_line_index(total: usize, spec: i32) -> usize {
     if total == 0 {
         return 0;
     }
@@ -304,12 +308,7 @@ fn resolve_line_index(total: usize, spec: i32, is_start: bool) -> usize {
         let from_end = (-spec) as usize;
         total.saturating_sub(from_end)
     } else {
-        let abs = spec as usize;
-        if is_start {
-            abs.min(total - 1)
-        } else {
-            abs.min(total - 1)
-        }
+        (spec as usize).min(total - 1)
     }
 }
 
