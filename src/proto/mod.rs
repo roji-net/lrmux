@@ -228,8 +228,9 @@ pub enum ClientMsg {
     /// `colors`: include fg/bg/attrs when the format supports them.
     /// Optional `term_fg` / `term_bg` override the pane's cached defaults.
     /// Prefer leaving these unset so HTML uses the captured pane's palette.
-    /// `include_scrollback`: prepend the pane's scrollback history (tmux `-S -`).
-    /// Trailing on the wire so older peers ignore/omit it.
+    /// History/header options trail the palette block so older peers ignore them.
+    /// `history_mode`: 0 = visible only, 1 = line range over scrollback+grid.
+    /// `line_start`/`line_end`: tmux `-S`/`-E` (`i32::MIN`/`MAX` = `-`).
     CaptureWindow {
         session: Option<String>,
         window: Option<u8>,
@@ -237,7 +238,10 @@ pub enum ClientMsg {
         colors: bool,
         term_fg: Option<(u8, u8, u8)>,
         term_bg: Option<(u8, u8, u8)>,
-        include_scrollback: bool,
+        history_mode: u8,
+        line_start: i32,
+        line_end: i32,
+        include_headers: bool,
     },
     /// Send keys to a specific window's PTY (CLI: send-keys).
     /// If session is None, uses the first session.
@@ -671,7 +675,10 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             colors,
             term_fg,
             term_bg,
-            include_scrollback,
+            history_mode,
+            line_start,
+            line_end,
+            include_headers,
         } => {
             payload.push(C_CAPTURE_WINDOW);
             match session {
@@ -711,10 +718,29 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
                     None => payload.push(0),
                 }
             }
-            // Trailing: include scrollback history (omit when false for
-            // older servers that stop after the palette block).
-            if *include_scrollback {
+            // Trailing capture options (omit when defaults for older servers):
+            //   kind 1: full history, no headers (first scrollback commit)
+            //   kind 2: flags + start/end i32 (bit0 = headers, bit1 = history range)
+            let want_history = *history_mode != 0;
+            let want_headers = *include_headers;
+            if want_history
+                && !want_headers
+                && *line_start == i32::MIN
+                && *line_end == i32::MAX
+            {
                 payload.push(1);
+            } else if want_history || want_headers {
+                payload.push(2);
+                let mut flags = 0u8;
+                if want_headers {
+                    flags |= 0x01;
+                }
+                if want_history {
+                    flags |= 0x02;
+                }
+                payload.push(flags);
+                payload.extend_from_slice(&line_start.to_le_bytes());
+                payload.extend_from_slice(&line_end.to_le_bytes());
             }
         }
         ClientMsg::SendKeys {
@@ -1463,7 +1489,8 @@ fn decode_client_body(tag: u8, data: &[u8]) -> io::Result<ClientMsg> {
             } else {
                 (None, None)
             };
-            let include_scrollback = r.first().copied().unwrap_or(0) != 0;
+            let (history_mode, line_start, line_end, include_headers) =
+                decode_capture_window_trailer(r);
             Ok(ClientMsg::CaptureWindow {
                 session,
                 window,
@@ -1471,7 +1498,10 @@ fn decode_client_body(tag: u8, data: &[u8]) -> io::Result<ClientMsg> {
                 colors,
                 term_fg,
                 term_bg,
-                include_scrollback,
+                history_mode,
+                line_start,
+                line_end,
+                include_headers,
             })
         }
         C_SEND_KEYS => {
@@ -2099,6 +2129,34 @@ fn read_optional_string(r: &mut &[u8]) -> io::Result<String> {
     let s = String::from_utf8_lossy(&r[..len]).into_owned();
     *r = &r[len..];
     Ok(s)
+}
+
+/// Decode CaptureWindow trailing history/header options.
+/// Returns `(history_mode, line_start, line_end, include_headers)`.
+pub(crate) fn decode_capture_window_trailer(r: &[u8]) -> (u8, i32, i32, bool) {
+    match r.first().copied() {
+        // kind 2: flags + start/end i32.
+        Some(2) if r.len() >= 10 => {
+            let flags = r[1];
+            let start = i32::from_le_bytes([r[2], r[3], r[4], r[5]]);
+            let end = i32::from_le_bytes([r[6], r[7], r[8], r[9]]);
+            let headers = flags & 0x01 != 0;
+            let history = if flags & 0x02 != 0 { 1 } else { 0 };
+            (history, start, end, headers)
+        }
+        Some(2) => {
+            let flags = r.get(1).copied().unwrap_or(0);
+            (
+                if flags & 0x02 != 0 { 1 } else { 0 },
+                i32::MIN,
+                i32::MAX,
+                flags & 0x01 != 0,
+            )
+        }
+        // kind 1 (and any other non-zero): full history, no headers.
+        Some(b) if b != 0 => (1, i32::MIN, i32::MAX, false),
+        _ => (0, 0, 0, false),
+    }
 }
 
 fn read_u8(r: &mut &[u8]) -> io::Result<u8> {
@@ -2772,54 +2830,100 @@ mod tests {
             colors: false,
             term_fg: None,
             term_bg: None,
-            include_scrollback: true,
+            history_mode: 1,
+            line_start: i32::MIN,
+            line_end: i32::MAX,
+            include_headers: false,
         });
         match decode_client(&mut &with_sb[..]).unwrap() {
             ClientMsg::CaptureWindow {
-                include_scrollback, ..
-            } => assert!(include_scrollback),
+                history_mode,
+                line_start,
+                line_end,
+                include_headers,
+                ..
+            } => {
+                assert_eq!(history_mode, 1);
+                assert_eq!((line_start, line_end), (i32::MIN, i32::MAX));
+                assert!(!include_headers);
+            }
             other => panic!("unexpected {other:?}"),
         }
 
-        let without_sb = encode_client(&ClientMsg::CaptureWindow {
+        let ranged = encode_client(&ClientMsg::CaptureWindow {
             session: None,
             window: None,
             format: 1,
             colors: true,
             term_fg: None,
             term_bg: None,
-            include_scrollback: false,
+            history_mode: 1,
+            line_start: -100,
+            line_end: i32::MAX,
+            include_headers: true,
         });
-        match decode_client(&mut &without_sb[..]).unwrap() {
+        match decode_client(&mut &ranged[..]).unwrap() {
             ClientMsg::CaptureWindow {
-                include_scrollback,
+                history_mode,
+                line_start,
+                line_end,
+                include_headers,
                 colors,
-                format,
                 ..
             } => {
-                assert!(!include_scrollback);
+                assert_eq!(history_mode, 1);
+                assert_eq!(line_start, -100);
+                assert_eq!(line_end, i32::MAX);
+                assert!(include_headers);
                 assert!(colors);
-                assert_eq!(format, 1);
             }
             other => panic!("unexpected {other:?}"),
         }
 
-        // Legacy payload: no trailing scrollback byte → false.
-        let mut payload = vec![C_CAPTURE_WINDOW, 0, 0, 0, 0, 0]; // no session/window, ascii, no colors, no palette
-        let legacy = frame(payload.clone());
-        match decode_client(&mut &legacy[..]).unwrap() {
+        let headers_only = encode_client(&ClientMsg::CaptureWindow {
+            session: None,
+            window: None,
+            format: 0,
+            colors: false,
+            term_fg: None,
+            term_bg: None,
+            history_mode: 0,
+            line_start: 0,
+            line_end: 0,
+            include_headers: true,
+        });
+        match decode_client(&mut &headers_only[..]).unwrap() {
             ClientMsg::CaptureWindow {
-                include_scrollback, ..
-            } => assert!(!include_scrollback),
+                history_mode,
+                include_headers,
+                ..
+            } => {
+                assert_eq!(history_mode, 0);
+                assert!(include_headers);
+            }
             other => panic!("unexpected {other:?}"),
         }
-        // Same with explicit scrollback trailer.
+
+        // Legacy payload: no trailer → visible only.
+        let mut payload = vec![C_CAPTURE_WINDOW, 0, 0, 0, 0, 0];
+        let legacy = frame(payload.clone());
+        match decode_client(&mut &legacy[..]).unwrap() {
+            ClientMsg::CaptureWindow { history_mode, .. } => assert_eq!(history_mode, 0),
+            other => panic!("unexpected {other:?}"),
+        }
+        // kind 1 trailer → full history.
         payload.push(1);
-        let modern = frame(payload);
-        match decode_client(&mut &modern[..]).unwrap() {
+        let kind1 = frame(payload);
+        match decode_client(&mut &kind1[..]).unwrap() {
             ClientMsg::CaptureWindow {
-                include_scrollback, ..
-            } => assert!(include_scrollback),
+                history_mode,
+                line_start,
+                line_end,
+                ..
+            } => {
+                assert_eq!(history_mode, 1);
+                assert_eq!((line_start, line_end), (i32::MIN, i32::MAX));
+            }
             other => panic!("unexpected {other:?}"),
         }
     }

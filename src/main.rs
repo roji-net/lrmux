@@ -208,14 +208,14 @@ enum CliAction {
     },
     /// `kill-window -t <target>`
     KillWindow(cmd::Target),
-    /// `capture-pane -t <target> [-p] [-c|--colors] [-S -|--scrollback] [--format …] [--clipboard] [--file path]`
+    /// `capture-pane -t <target> [-p] [-c|--colors] [-S/-E/--scrollback] [-H] [--format …] …`
     CapturePane {
         server: Option<String>,
         target: Option<String>,
         print: bool,
         colors: bool,
         format: crate::server::CaptureFormat,
-        include_scrollback: bool,
+        capture: cmd::CaptureOpts,
         clipboard: bool,
         file: Option<String>,
     },
@@ -507,7 +507,7 @@ fn parse_args() -> CliAction {
                 print: parsed.has("p") || parsed.has("print"),
                 colors,
                 format,
-                include_scrollback: cmd::capture_includes_scrollback(subcmd_args, &parsed),
+                capture: cmd::parse_capture_opts(subcmd_args, &parsed),
                 clipboard: parsed.has("clipboard"),
                 file: parsed
                     .get("file")
@@ -1318,7 +1318,7 @@ fn run() -> io::Result<()> {
             print,
             colors,
             format,
-            include_scrollback,
+            capture,
             clipboard,
             file,
         } => cli_capture_window(
@@ -1326,7 +1326,7 @@ fn run() -> io::Result<()> {
             target.as_deref(),
             format,
             colors,
-            include_scrollback,
+            capture,
             print,
             clipboard,
             file.as_deref(),
@@ -2108,7 +2108,7 @@ fn cli_capture_window(
     raw_target: Option<&str>,
     format: crate::server::CaptureFormat,
     colors: bool,
-    include_scrollback: bool,
+    capture: cmd::CaptureOpts,
     print: bool,
     clipboard: bool,
     file: Option<&str>,
@@ -2130,7 +2130,7 @@ fn cli_capture_window(
         window,
         format.as_u8(),
         colors,
-        include_scrollback,
+        capture,
     )
     .map_err(|e| {
         // Session miss while the name matches a running server → hint `-s`.

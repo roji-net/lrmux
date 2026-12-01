@@ -69,6 +69,46 @@ impl TerminalPalette {
     }
 }
 
+/// Which lines of the pane history to capture (tmux `-S`/`-E`).
+///
+/// Line indexes span scrollback (oldest = 0) then the visible grid.
+/// `i32::MIN` / `i32::MAX` mean start / end of history (`-`). Negative
+/// values count back from the end (`-1` = last line).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureHistory {
+    /// Visible grid only (default when `-S`/`-E`/`--scrollback` omitted).
+    #[default]
+    Visible,
+    /// Inclusive range over scrollback + visible.
+    Range { start: i32, end: i32 },
+}
+
+impl CaptureHistory {
+    pub fn full() -> Self {
+        Self::Range {
+            start: i32::MIN,
+            end: i32::MAX,
+        }
+    }
+
+    pub fn is_visible_only(self) -> bool {
+        matches!(self, Self::Visible)
+    }
+}
+
+/// Optional metadata prepended when `-H` / `--include-headers` is set.
+#[derive(Clone, Debug, Default)]
+pub struct CaptureHeaderInfo {
+    pub server: String,
+    pub session: String,
+    pub window_index: usize,
+    pub window_name: String,
+    pub pane_id: u32,
+    pub cols: u16,
+    pub rows: u16,
+    pub scrollback_len: usize,
+}
+
 /// Render a pane for `capture-pane`.
 ///
 /// `colors` (`-c` / `--colors`) includes per-cell fg/bg/attrs when the
@@ -78,16 +118,21 @@ impl TerminalPalette {
 /// `palette` is an optional override; normally the pane's cached OSC 10/11
 /// colors (from an attached viewer of that pane) are used so HTML matches
 /// the captured terminal, not whoever ran `capture-pane`.
+///
+/// When `include_headers` is set, a `#`-comment metadata block is prepended
+/// (skipped for HTML, which already has its own document chrome).
 pub fn render_pane(
     pane: &Pane,
     format: CaptureFormat,
     colors: bool,
-    include_scrollback: bool,
+    history: CaptureHistory,
+    include_headers: bool,
+    header: Option<&CaptureHeaderInfo>,
     palette: TerminalPalette,
 ) -> String {
     let palette = pane.terminal_palette().merge(palette);
-    let rows = collect_rows(pane, include_scrollback);
-    match format {
+    let rows = collect_rows(pane, history);
+    let body = match format {
         // ascii never carries styles — `-c` is a no-op here.
         CaptureFormat::Ascii => render_plain(&rows),
         CaptureFormat::Ansi => {
@@ -107,28 +152,165 @@ pub fn render_pane(
                 render_markdown_plain(&rows)
             }
         }
+    };
+    if include_headers && !matches!(format, CaptureFormat::Html) {
+        if let Some(info) = header {
+            let mut out = format_capture_header(info, history, rows.len());
+            if !body.is_empty() {
+                out.push_str(&body);
+                if !body.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            return out;
+        }
     }
+    body
 }
 
-fn collect_rows(pane: &Pane, include_scrollback: bool) -> Vec<Vec<Cell>> {
+fn format_capture_header(
+    info: &CaptureHeaderInfo,
+    history: CaptureHistory,
+    captured_lines: usize,
+) -> String {
+    let mode = match history {
+        CaptureHistory::Visible => "visible".to_string(),
+        CaptureHistory::Range { start, end } => {
+            let s = if start == i32::MIN {
+                "-".into()
+            } else {
+                start.to_string()
+            };
+            let e = if end == i32::MAX {
+                "-".into()
+            } else {
+                end.to_string()
+            };
+            format!("range:{s}:{e}")
+        }
+    };
+    let win = if info.window_name.is_empty() {
+        info.window_index.to_string()
+    } else {
+        format!("{}:{}", info.window_index, info.window_name)
+    };
+    format!(
+        "# lrmux capture-pane\n\
+         # server={} session={} window={} pane=%{}\n\
+         # grid={}x{} scrollback={} captured_lines={} mode={}\n\
+         # time={}\n",
+        info.server,
+        info.session,
+        win,
+        info.pane_id,
+        info.cols,
+        info.rows,
+        info.scrollback_len,
+        captured_lines,
+        mode,
+        capture_timestamp_utc(),
+    )
+}
+
+fn capture_timestamp_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (days, rem) = (secs / 86400, secs % 86400);
+    let (hours, rem) = (rem / 3600, rem % 3600);
+    let (mins, secs) = (rem / 60, rem % 60);
+    let (year, month, day) = epoch_days_to_ymd(days as i64);
+    format!("{year:04}-{month:02}-{day:02}T{hours:02}:{mins:02}:{secs:02}Z")
+}
+
+fn epoch_days_to_ymd(days: i64) -> (i64, u32, u32) {
+    // Civil from days (Howard Hinnant), UTC.
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}
+
+fn collect_rows(pane: &Pane, history: CaptureHistory) -> Vec<Vec<Cell>> {
     let cols = pane.cols as usize;
-    let mut out = Vec::new();
-    if include_scrollback {
-        for r in pane.scrollback_rows() {
-            out.push(trim_row(&r, cols));
+    let mut out = match history {
+        CaptureHistory::Visible => {
+            let mut rows = Vec::with_capacity(pane.rows as usize);
+            for row in 0..pane.rows as usize {
+                if let Some(r) = pane.grid.row(row) {
+                    rows.push(trim_row(r, cols));
+                } else {
+                    rows.push(Vec::new());
+                }
+            }
+            rows
         }
-    }
-    for row in 0..pane.rows as usize {
-        if let Some(r) = pane.grid.row(row) {
-            out.push(trim_row(r, cols));
-        } else {
-            out.push(Vec::new());
+        CaptureHistory::Range { start, end } => {
+            let mut all = Vec::new();
+            for r in pane.scrollback_rows() {
+                all.push(trim_row(&r, cols));
+            }
+            for row in 0..pane.rows as usize {
+                if let Some(r) = pane.grid.row(row) {
+                    all.push(trim_row(r, cols));
+                } else {
+                    all.push(Vec::new());
+                }
+            }
+            let (lo, hi) = resolve_line_range(all.len(), start, end);
+            all.into_iter().skip(lo).take(hi.saturating_sub(lo)).collect()
         }
-    }
+    };
     while out.last().map(|r| r.is_empty()).unwrap_or(false) {
         out.pop();
     }
     out
+}
+
+/// Resolve tmux-style inclusive start/end into a half-open `[lo, hi)` slice.
+pub fn resolve_line_range(total: usize, start: i32, end: i32) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let lo = resolve_line_index(total, start, true);
+    let hi_incl = resolve_line_index(total, end, false);
+    let hi = hi_incl.saturating_add(1).min(total);
+    if lo >= hi {
+        (lo.min(total), lo.min(total))
+    } else {
+        (lo, hi)
+    }
+}
+
+fn resolve_line_index(total: usize, spec: i32, is_start: bool) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    if spec == i32::MIN {
+        return 0;
+    }
+    if spec == i32::MAX {
+        return total - 1;
+    }
+    if spec < 0 {
+        let from_end = (-spec) as usize;
+        total.saturating_sub(from_end)
+    } else {
+        let abs = spec as usize;
+        if is_start {
+            abs.min(total - 1)
+        } else {
+            abs.min(total - 1)
+        }
+    }
 }
 
 fn trim_row(r: &[Cell], cols: usize) -> Vec<Cell> {
@@ -416,5 +598,15 @@ mod tests {
         assert!(html.contains("<!DOCTYPE html>"));
         assert!(html.contains("color:#00ff00"));
         assert!(!html.contains("```"));
+    }
+
+    #[test]
+    fn line_range_tmux_semantics() {
+        // 10 lines: indexes 0..9
+        assert_eq!(resolve_line_range(10, i32::MIN, i32::MAX), (0, 10));
+        assert_eq!(resolve_line_range(10, -3, i32::MAX), (7, 10)); // last 3
+        assert_eq!(resolve_line_range(10, 0, 2), (0, 3));
+        assert_eq!(resolve_line_range(10, -1, -1), (9, 10));
+        assert_eq!(resolve_line_range(0, i32::MIN, i32::MAX), (0, 0));
     }
 }
