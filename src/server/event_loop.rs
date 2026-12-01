@@ -1849,6 +1849,7 @@ pub fn run(
                                             colors,
                                             term_fg,
                                             term_bg,
+                                            include_scrollback,
                                         } => {
                                             // Name, "$id", or first session when unset.
                                             let si = find_session(&sessions, &session)
@@ -1878,7 +1879,7 @@ pub fn run(
                                                             sessions[si].windows[wi].pane(),
                                                             fmt,
                                                             colors,
-                                                            false,
+                                                            include_scrollback,
                                                             palette,
                                                         ))
                                                     }
@@ -4475,14 +4476,21 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> io::Result<Option<ClientMsg>> {
                             "CaptureWindow term_bg truncated",
                         ));
                     }
-                    Some((data[off + 1], data[off + 2], data[off + 3]))
+                    let rgb = (data[off + 1], data[off + 2], data[off + 3]);
+                    off += 4;
+                    Some(rgb)
                 } else {
+                    off += 1;
                     None
                 };
                 (fg, bg)
+            } else if data.get(off) == Some(&0) {
+                off += 1;
+                (None, None)
             } else {
                 (None, None)
             };
+            let include_scrollback = data.get(off).copied().unwrap_or(0) != 0;
             ClientMsg::CaptureWindow {
                 session,
                 window,
@@ -4490,6 +4498,7 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> io::Result<Option<ClientMsg>> {
                 colors,
                 term_fg,
                 term_bg,
+                include_scrollback,
             }
         }
         0x14 => {
@@ -6144,15 +6153,8 @@ fn handle_single_control_command(
                 .get("t")
                 .or_else(|| parsed.get("target"))
                 .map(|s| s.to_string());
-            let include_scrollback = args.iter().enumerate().any(|(i, a)| {
-                let v = if a == "-S" {
-                    args.get(i + 1).map(|s| s.as_str())
-                } else {
-                    a.strip_prefix("-S")
-                };
-                v.map(|v| v == "-" || v.parse::<i64>().map(|n| n < 0).unwrap_or(false))
-                    .unwrap_or(false)
-            });
+            let include_scrollback =
+                crate::cmd::capture_includes_scrollback(&args, &parsed);
             // tmux `-e` = include SGR; `-c` / `--colors` = include styles in
             // the chosen --format. Without colors, formats emit text only.
             let tmux_e = args.iter().any(|a| {

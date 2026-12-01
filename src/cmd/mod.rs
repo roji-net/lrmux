@@ -170,6 +170,36 @@ impl ParsedCmd {
     }
 }
 
+/// Whether `capture-pane` should prepend scrollback history.
+///
+/// Matches tmux/iTerm control-mode: `-S -` or `-S -<n>` (negative start),
+/// plus the long form `--scrollback`. A bare `-S` (empty value) also
+/// means "full history" for CLI convenience.
+pub fn capture_includes_scrollback(args: &[String], parsed: &ParsedCmd) -> bool {
+    if parsed.has("scrollback") {
+        return true;
+    }
+    if let Some(v) = parsed.get("S") {
+        if v.is_empty() || v == "-" {
+            return true;
+        }
+        if let Ok(n) = v.parse::<i64>() {
+            return n < 0;
+        }
+    }
+    // Clustered / glued forms (`-S-`, `-S-100`) that parse_flags may not
+    // split the same way as a separate value token.
+    args.iter().enumerate().any(|(i, a)| {
+        let v = if a == "-S" {
+            args.get(i + 1).map(|s| s.as_str())
+        } else {
+            a.strip_prefix("-S")
+        };
+        v.map(|v| v == "-" || v.parse::<i64>().map(|n| n < 0).unwrap_or(false))
+            .unwrap_or(false)
+    })
+}
+
 /// Parse a command line into a ParsedCmd.
 /// Supports:
 ///   -s value, -s=value       (short flag with value)
@@ -212,6 +242,7 @@ pub fn parse_flags(args: &[String]) -> ParsedCmd {
                         | "detached"
                         | "colors"
                         | "clipboard"
+                        | "scrollback"
                         | "headless"
                         | "shift"
                         | "alt"
@@ -445,7 +476,7 @@ mouse tracking. Useful for driving and debugging TUI apps.",
         aliases: &["capturep", "capture-window"],
         summary: "Print a pane's contents",
         usage: "    \
-lrmux capture-pane [-s <server|host:port>] -t <target> [-p] [-c|--colors] [--format ascii|ansi|html|markdown] [--clipboard] [--file <path>]",
+lrmux capture-pane [-s <server|host:port>] -t <target> [-p] [-c|--colors] [-S -|--scrollback] [--format ascii|ansi|html|markdown] [--clipboard] [--file <path>]",
         body: "\
 -s, --server <server|host:port>  Server to query (name or TCP address).\n\
                                  With several servers and no -s / nested\n\
@@ -455,6 +486,8 @@ lrmux capture-pane [-s <server|host:port>] -t <target> [-p] [-c|--colors] [--for
                                (positional target also accepted)\n\
 -p, --print                    Print to stdout\n\
 -c, --colors                   Include cell styles\n\
+-S -, --scrollback             Include the pane's scrollback history\n\
+                               (tmux-compatible; default is visible grid only)\n\
 --format <ascii|ansi|html|markdown>\n\
 --clipboard                    Copy to the system clipboard\n\
 --file <path>                  Write to a file",
@@ -1488,5 +1521,29 @@ mod tests {
             .is_err()
         );
         assert!(build_input_events(&parse_flags(&["click".into(), "notanum".into()])).is_err());
+    }
+
+    #[test]
+    fn capture_scrollback_flag_parsing() {
+        let cases: &[(&[&str], bool)] = &[
+            (&[], false),
+            (&["-p"], false),
+            (&["--scrollback"], true),
+            (&["-S", "-"], true),
+            (&["-S", "-200"], true),
+            (&["-S-"], true),
+            (&["-S-50"], true),
+            (&["-S", "0"], false),
+            (&["-S", "10"], false),
+        ];
+        for (args, want) in cases {
+            let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let parsed = parse_flags(&args);
+            assert_eq!(
+                capture_includes_scrollback(&args, &parsed),
+                *want,
+                "args={args:?}"
+            );
+        }
     }
 }

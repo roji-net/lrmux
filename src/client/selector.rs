@@ -837,6 +837,7 @@ fn capture_entry(flash: &mut Option<String>, e: &Entry) {
         None,
         format.as_u8(),
         true,
+        false,
     ) {
         Ok(content) => match std::fs::write(&path, &content) {
             Ok(()) => *flash = Some(format!("saved {} bytes → {path}", content.len())),
@@ -864,6 +865,7 @@ fn view_entry(flash: &mut Option<String>, e: &Entry) {
         None,
         crate::server::CaptureFormat::Ansi.as_u8(),
         true,
+        false,
     ) {
         Ok(content) => {
             let title = format!("{} — {}", e.session_cell(), e.status_label());

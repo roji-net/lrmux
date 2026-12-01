@@ -228,6 +228,8 @@ pub enum ClientMsg {
     /// `colors`: include fg/bg/attrs when the format supports them.
     /// Optional `term_fg` / `term_bg` override the pane's cached defaults.
     /// Prefer leaving these unset so HTML uses the captured pane's palette.
+    /// `include_scrollback`: prepend the pane's scrollback history (tmux `-S -`).
+    /// Trailing on the wire so older peers ignore/omit it.
     CaptureWindow {
         session: Option<String>,
         window: Option<u8>,
@@ -235,6 +237,7 @@ pub enum ClientMsg {
         colors: bool,
         term_fg: Option<(u8, u8, u8)>,
         term_bg: Option<(u8, u8, u8)>,
+        include_scrollback: bool,
     },
     /// Send keys to a specific window's PTY (CLI: send-keys).
     /// If session is None, uses the first session.
@@ -668,6 +671,7 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             colors,
             term_fg,
             term_bg,
+            include_scrollback,
         } => {
             payload.push(C_CAPTURE_WINDOW);
             match session {
@@ -706,6 +710,11 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
                     }
                     None => payload.push(0),
                 }
+            }
+            // Trailing: include scrollback history (omit when false for
+            // older servers that stop after the palette block).
+            if *include_scrollback {
+                payload.push(1);
             }
         }
         ClientMsg::SendKeys {
@@ -1411,7 +1420,8 @@ fn decode_client_body(tag: u8, data: &[u8]) -> io::Result<ClientMsg> {
             } else {
                 (0, false)
             };
-            // Optional outer-TTY palette (OSC 10/11).
+            // Optional outer-TTY palette (OSC 10/11). Consume the present /
+            // absent marker so a trailing include_scrollback byte is readable.
             let (term_fg, term_bg) = if r.first() == Some(&1) {
                 r = &r[1..];
                 let fg = if r.first() == Some(&1) {
@@ -1424,8 +1434,10 @@ fn decode_client_body(tag: u8, data: &[u8]) -> io::Result<ClientMsg> {
                     let rgb = (r[1], r[2], r[3]);
                     r = &r[4..];
                     Some(rgb)
-                } else {
+                } else if !r.is_empty() {
                     r = &r[1..];
+                    None
+                } else {
                     None
                 };
                 let bg = if r.first() == Some(&1) {
@@ -1436,14 +1448,22 @@ fn decode_client_body(tag: u8, data: &[u8]) -> io::Result<ClientMsg> {
                         ));
                     }
                     let rgb = (r[1], r[2], r[3]);
+                    r = &r[4..];
                     Some(rgb)
+                } else if !r.is_empty() {
+                    r = &r[1..];
+                    None
                 } else {
                     None
                 };
                 (fg, bg)
+            } else if r.first() == Some(&0) {
+                r = &r[1..];
+                (None, None)
             } else {
                 (None, None)
             };
+            let include_scrollback = r.first().copied().unwrap_or(0) != 0;
             Ok(ClientMsg::CaptureWindow {
                 session,
                 window,
@@ -1451,6 +1471,7 @@ fn decode_client_body(tag: u8, data: &[u8]) -> io::Result<ClientMsg> {
                 colors,
                 term_fg,
                 term_bg,
+                include_scrollback,
             })
         }
         C_SEND_KEYS => {
@@ -2740,5 +2761,66 @@ mod tests {
         assert_eq!(negotiate_range(r(3, 5), r(1, 2)), None); // server too old
         // Touching boundary counts as overlap.
         assert_eq!(negotiate_range(r(1, 3), r(3, 5)), Some(3));
+    }
+
+    #[test]
+    fn capture_window_scrollback_trailing_compatible() {
+        let with_sb = encode_client(&ClientMsg::CaptureWindow {
+            session: Some("main".into()),
+            window: Some(0),
+            format: 0,
+            colors: false,
+            term_fg: None,
+            term_bg: None,
+            include_scrollback: true,
+        });
+        match decode_client(&mut &with_sb[..]).unwrap() {
+            ClientMsg::CaptureWindow {
+                include_scrollback, ..
+            } => assert!(include_scrollback),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let without_sb = encode_client(&ClientMsg::CaptureWindow {
+            session: None,
+            window: None,
+            format: 1,
+            colors: true,
+            term_fg: None,
+            term_bg: None,
+            include_scrollback: false,
+        });
+        match decode_client(&mut &without_sb[..]).unwrap() {
+            ClientMsg::CaptureWindow {
+                include_scrollback,
+                colors,
+                format,
+                ..
+            } => {
+                assert!(!include_scrollback);
+                assert!(colors);
+                assert_eq!(format, 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Legacy payload: no trailing scrollback byte → false.
+        let mut payload = vec![C_CAPTURE_WINDOW, 0, 0, 0, 0, 0]; // no session/window, ascii, no colors, no palette
+        let legacy = frame(payload.clone());
+        match decode_client(&mut &legacy[..]).unwrap() {
+            ClientMsg::CaptureWindow {
+                include_scrollback, ..
+            } => assert!(!include_scrollback),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Same with explicit scrollback trailer.
+        payload.push(1);
+        let modern = frame(payload);
+        match decode_client(&mut &modern[..]).unwrap() {
+            ClientMsg::CaptureWindow {
+                include_scrollback, ..
+            } => assert!(include_scrollback),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

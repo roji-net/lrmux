@@ -142,6 +142,7 @@ pub fn capture_pane(
     window: Option<u8>,
     format: u8,
     colors: bool,
+    include_scrollback: bool,
 ) -> io::Result<String> {
     let mut stream = match tcp {
         Some(addr) => ipc::connect_tcp(addr)?,
@@ -188,6 +189,7 @@ pub fn capture_pane(
             colors,
             term_fg: None,
             term_bg: None,
+            include_scrollback,
         }),
     )?;
     loop {
