@@ -225,6 +225,13 @@ impl Grid {
         self.wrap_pending = false;
     }
 
+    /// Clear pending line-wrap. Full-width paints (e.g. TB placeholder
+    /// grids) leave this set after the last column; the next print would
+    /// scroll. CSI after those paints does not clear it the way CUP does.
+    pub fn clear_wrap_pending(&mut self) {
+        self.wrap_pending = false;
+    }
+
     /// Get a reference to a row. Returns None if out of bounds.
     pub fn row(&self, row: usize) -> Option<&[Cell]> {
         self.rows.get(row).map(|r| &r[..])

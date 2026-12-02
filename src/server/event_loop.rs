@@ -72,6 +72,15 @@ struct ClientConn {
     proto: u16,
     /// Application keepalive (None when disabled or proto too old).
     keepalive: Option<crate::keepalive::Keepalive>,
+    /// Image id → content fingerprint of the last GraphicsTransmit we
+    /// successfully queued for this client. Snapshot retransmit skips
+    /// blobs the client already has (TB frames are ~10–20 MiB; resending
+    /// on every window switch caused multi-second black screens).
+    graphics_sent: std::collections::HashMap<u32, u64>,
+    /// Set when a GraphicsTransmit was DroppedBusy/Cap — retry on POLLOUT
+    /// once the outbuf drains. Without this, icat #4+ stayed blank until
+    /// Ctrl-L (same-tick retransmit always saw a still-full outbuf).
+    graphics_retry: bool,
 }
 
 /// Maximum bytes buffered for a slow client before disconnecting it.
@@ -110,6 +119,8 @@ impl ClientConn {
             relay_in: Vec::new(),
             proto: crate::proto::PROTO_LEGACY,
             keepalive: None,
+            graphics_sent: std::collections::HashMap::new(),
+            graphics_retry: false,
         }
     }
 
@@ -244,17 +255,44 @@ fn client_send(client: &mut ClientConn, bytes: &[u8]) -> bool {
     flush_client_outbuf(client)
 }
 
+/// Result of trying to queue a droppable (graphics) frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DroppableSend {
+    /// Bytes were queued (and a non-blocking flush was attempted).
+    Sent { flush_ms: u64 },
+    /// Frame skipped because the client is still draining prior data —
+    /// caller must NOT mark the image as delivered.
+    DroppedBusy,
+    /// Frame skipped because it would exceed the hard outbuf cap.
+    DroppedCap,
+    /// Write error — disconnect the client.
+    Dead,
+}
+
 /// Like [`client_send`], but if the message does not fit, **drop it** and keep
 /// the client. Used for Kitty graphics — losing a frame is better than
 /// disconnecting into a reconnect storm (terminal-browser).
-fn client_send_droppable(client: &mut ClientConn, bytes: &[u8]) -> bool {
-    // Realtime path: if a previous multi‑MiB frame is still draining, skip
-    // this one. Queuing TB frames only adds multi-second latency.
-    const BUSY: usize = 512 * 1024;
-    if client.outbuf.len() > BUSY {
-        let _ = flush_client_outbuf(client);
+fn client_send_droppable(client: &mut ClientConn, bytes: &[u8]) -> DroppableSend {
+    // Realtime path for *huge* frames (TB ~10–20 MiB): if anything is still
+    // draining, skip — queuing another blob adds multi-second input latency.
+    // Modest frames (kitten icat PNG ~0.5 MiB) must still queue: a 64 KiB
+    // "busy" gate after the first transmit made icat #4+ permanently blank
+    // (DroppedBusy, same-tick retransmit also busy, no POLLOUT retry).
+    const BUSY: usize = 64 * 1024;
+    const HUGE: usize = 2 * 1024 * 1024;
+    if bytes.len() >= HUGE && client.outbuf.len() > BUSY {
+        let alive = flush_client_outbuf(client);
+        if !alive {
+            return DroppableSend::Dead;
+        }
         if client.outbuf.len() > BUSY {
-            return true;
+            return DroppableSend::DroppedBusy;
+        }
+    } else if client.outbuf.len() > BUSY {
+        // Best-effort drain before queuing a modest frame.
+        let alive = flush_client_outbuf(client);
+        if !alive {
+            return DroppableSend::Dead;
         }
     }
     if client.outbuf.len().saturating_add(bytes.len()) > CLIENT_OUTBUF_CAP {
@@ -264,10 +302,21 @@ fn client_send_droppable(client: &mut ClientConn, bytes: &[u8]) -> bool {
             bytes.len()
         ));
         // Still try to drain whatever is queued so we catch up.
-        return flush_client_outbuf(client);
+        let alive = flush_client_outbuf(client);
+        return if alive {
+            DroppableSend::DroppedCap
+        } else {
+            DroppableSend::Dead
+        };
     }
     client.outbuf.extend_from_slice(bytes);
-    flush_client_outbuf(client)
+    let t0 = std::time::Instant::now();
+    if !flush_client_outbuf(client) {
+        return DroppableSend::Dead;
+    }
+    DroppableSend::Sent {
+        flush_ms: t0.elapsed().as_millis() as u64,
+    }
 }
 
 /// Write as much buffered data to the client socket as possible without
@@ -727,6 +776,15 @@ pub fn run(
         // pty_map indices would become stale for subsequent PTYs.
         let mut pty_exits: Vec<(usize, usize, usize, i32)> = Vec::new();
         let mut pty_activity: Vec<(usize, usize)> = Vec::new();
+        // Defer GraphicsTransmit until after client input in this tick so
+        // Prefix / keys are not stuck behind encoding a 17 MiB TB frame.
+        let mut pending_gfx: Vec<(
+            usize,
+            usize,
+            u32,
+            Vec<crate::graphics::GraphicsEvent>,
+            std::time::Duration,
+        )> = Vec::new();
         let mut need_status_bar_all = false;
         for pty_i in 0..num_pty_fds {
             let pf = &fds[pty_base + pty_i];
@@ -777,9 +835,10 @@ pub fn run(
                 match pane.process_pty_output(palette_fallback, pixel_geo) {
                     Ok((true, raw, osc_queries)) => {
                         let pane_id = pane.id;
-                        let gfx = pane.take_graphics_events();
-                        let _ =
-                            send_graphics_to_window_viewers(&mut clients, si, wi, pane_id, &gfx);
+                        let (gfx, gfx_ingest) = pane.take_graphics_events();
+                        if !gfx.is_empty() {
+                            pending_gfx.push((si, wi, pane_id, gfx, gfx_ingest));
+                        }
                         let _ = send_grid_update_to_window_viewers(&mut clients, si, wi, pane);
                         // Forward raw output to control clients viewing this window.
                         let cc_bytes = pane.take_cc_forward_bytes(&raw);
@@ -2516,6 +2575,69 @@ pub fn run(
                     if !need_snapshot.contains(&client_idx) {
                         need_snapshot.push(client_idx);
                     }
+                } else if clients[client_idx].graphics_retry
+                    && !clients[client_idx].is_control
+                    && clients[client_idx].attach
+                    && clients[client_idx].proto >= proto::PROTO_GRAPHICS
+                    && clients[client_idx].outbuf.len() <= 64 * 1024
+                {
+                    // Outbuf drained after a DroppedBusy graphics frame —
+                    // push referenced blobs the client still lacks.
+                    let si = clients[client_idx].session_idx;
+                    let wi = clients[client_idx].active_window;
+                    if si < sessions.len() && wi < sessions[si].windows.len() {
+                        let pane_id = sessions[si].windows[wi].active_pane_id();
+                        if let Some(pi) = sessions[si].windows[wi]
+                            .panes
+                            .iter()
+                            .position(|p| p.id == pane_id)
+                        {
+                            clients[client_idx].graphics_retry = false;
+                            retransmit_pane_graphics(
+                                &mut clients,
+                                client_idx,
+                                &sessions[si].windows[wi].panes[pi],
+                            );
+                            // retransmit may have dropped again — flag stays
+                            // set inside retransmit_pane_graphics on drop.
+                        }
+                    } else {
+                        clients[client_idx].graphics_retry = false;
+                    }
+                }
+            }
+        }
+
+        // Graphics after client input: Prefix/keys already dispatched this
+        // tick; now ship any Kitty frames collected from PTY reads.
+        let mut gfx_panes: Vec<(usize, usize, u32)> = Vec::new();
+        for (si, wi, pane_id, gfx, ingest) in pending_gfx {
+            let _ = send_graphics_to_window_viewers(&mut clients, si, wi, pane_id, &gfx, ingest);
+            if !gfx_panes.contains(&(si, wi, pane_id)) {
+                gfx_panes.push((si, wi, pane_id));
+            }
+        }
+        // Retry referenced blobs that were DroppedBusy earlier this tick
+        // (or a prior one) — otherwise placeholders stay black forever.
+        for (si, wi, pane_id) in gfx_panes {
+            if si >= sessions.len() || wi >= sessions[si].windows.len() {
+                continue;
+            }
+            let Some(pi) = sessions[si].windows[wi]
+                .panes
+                .iter()
+                .position(|p| p.id == pane_id)
+            else {
+                continue;
+            };
+            for ci in 0..clients.len() {
+                if clients[ci].attach
+                    && !clients[ci].is_control
+                    && clients[ci].session_idx == si
+                    && clients[ci].active_window == wi
+                    && clients[ci].proto >= proto::PROTO_GRAPHICS
+                {
+                    retransmit_pane_graphics(&mut clients, ci, &sessions[si].windows[wi].panes[pi]);
                 }
             }
         }
@@ -3141,6 +3263,10 @@ fn send_snapshot_to_client(client: &mut ClientConn, sessions: &[Session]) -> io:
         let pane = &window.panes[pi];
         // Retransmit only images referenced by current placeholders — a full
         // store dump of TB frames can be tens of MiB and used to abort attach.
+        // Skip blobs this client already has: window-switch snapshots used to
+        // resend ~17 MiB and leave the pane black for seconds while the
+        // client drained the outbuf (the following `\x1b[2J` also wiped the
+        // just-emitted Kitty image; the client re-emits from its cache).
         if client.proto >= proto::PROTO_GRAPHICS {
             let ids = pane.referenced_image_ids();
             for id in ids {
@@ -3148,6 +3274,12 @@ fn send_snapshot_to_client(client: &mut ClientConn, sessions: &[Session]) -> io:
                     continue;
                 };
                 if img.data.is_empty() {
+                    continue;
+                }
+                let fp = crate::graphics::store::image_fingerprint(
+                    img.width, img.height, img.format, img.zlib, &img.data,
+                );
+                if client.graphics_sent.get(&id) == Some(&fp) {
                     continue;
                 }
                 let gmsg = proto::encode_server(&ServerMsg::GraphicsTransmit {
@@ -3161,11 +3293,24 @@ fn send_snapshot_to_client(client: &mut ClientConn, sessions: &[Session]) -> io:
                     place_rows: img.place_rows.unwrap_or(0),
                     data: img.data.clone(),
                 });
-                if !client_send_droppable(client, &gmsg) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "client gone",
-                    ));
+                match client_send_droppable(client, &gmsg) {
+                    DroppableSend::Sent { .. } => {
+                        client.graphics_sent.insert(id, fp);
+                    }
+                    DroppableSend::DroppedBusy | DroppableSend::DroppedCap => {
+                        crate::graphics::timing::record_drop(
+                            "server",
+                            id,
+                            gmsg.len(),
+                            "snapshot-busy",
+                        );
+                    }
+                    DroppableSend::Dead => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "client gone",
+                        ));
+                    }
                 }
             }
         }
@@ -4247,14 +4392,16 @@ fn send_graphics_to_window_viewers(
     window_idx: usize,
     pane_id: u32,
     events: &[crate::graphics::GraphicsEvent],
+    ingest: std::time::Duration,
 ) -> io::Result<()> {
     if events.is_empty() {
         return Ok(());
     }
+    let ingest_ms = crate::graphics::timing::duration_ms(ingest);
     // Belt-and-suspenders with pane::take_graphics_events coalescing.
     let events = coalesce_transmit_events(events);
     for ev in &events {
-        let msg = match ev {
+        match ev {
             crate::graphics::GraphicsEvent::Transmit {
                 image_id,
                 width,
@@ -4264,13 +4411,17 @@ fn send_graphics_to_window_viewers(
                 data,
                 place_cols,
                 place_rows,
-                ..
+                need_placeholders: _,
             } => {
                 if data.is_empty() && *width == 0 {
                     // Placement-only — clients already have the blob.
                     continue;
                 }
-                proto::encode_server(&ServerMsg::GraphicsTransmit {
+                let fp = crate::graphics::store::image_fingerprint(
+                    *width, *height, *format, *zlib, data,
+                );
+                let enc_t0 = std::time::Instant::now();
+                let msg = proto::encode_server(&ServerMsg::GraphicsTransmit {
                     pane_id,
                     image_id: *image_id,
                     width: *width,
@@ -4280,28 +4431,138 @@ fn send_graphics_to_window_viewers(
                     place_cols: place_cols.unwrap_or(0),
                     place_rows: place_rows.unwrap_or(0),
                     data: data.clone(),
-                })
+                });
+                let encode_ms = crate::graphics::timing::duration_ms(enc_t0.elapsed());
+                let place_c = place_cols.unwrap_or(0);
+                let place_r = place_rows.unwrap_or(0);
+                // -CC / iTerm: OSC 1337 inline (Kitty t=f never painted in
+                // iTerm's control-mode emulator; cache files were written
+                // and ignored). PNG/JPEG only — TB's raw RGBA is too big
+                // for `%output` and isn't an iTerm-native payload.
+                if let Some(seq) = crate::graphics::placeholder::emit_iterm2_inline(
+                    place_c.max(1),
+                    place_r.max(1),
+                    data,
+                ) {
+                    crate::log::info(&format!(
+                        "cc gfx pane=%{pane_id} id={} {} → OSC 1337",
+                        image_id,
+                        crate::graphics::timing::fmt_bytes(data.len()),
+                    ));
+                    crate::graphics::timing::record_server(crate::graphics::timing::ServerRecord {
+                        image_id: *image_id,
+                        bytes: data.len(),
+                        zlib: *zlib,
+                        place_cols: place_c,
+                        place_rows: place_r,
+                        ingest_ms,
+                        encode_ms: 0.0,
+                        out_ms: 0.0,
+                        dropped: false,
+                    });
+                    forward_output_to_control_clients(clients, pane_id, &seq);
+                } else if clients.iter().any(|c| c.is_control) {
+                    crate::log::info(&format!(
+                        "cc gfx pane=%{pane_id} id={} {} skipped (need PNG/JPEG ≤1.5MiB for -CC/iTerm)",
+                        image_id,
+                        crate::graphics::timing::fmt_bytes(data.len()),
+                    ));
+                    crate::graphics::timing::record_drop(
+                        "server",
+                        *image_id,
+                        data.len(),
+                        "cc-not-iterm-png",
+                    );
+                }
+                let mut i = 0;
+                while i < clients.len() {
+                    if clients[i].session_idx == session_idx
+                        && clients[i].active_window == window_idx
+                        && !clients[i].is_control
+                        && clients[i].proto >= proto::PROTO_GRAPHICS
+                    {
+                        match client_send_droppable(&mut clients[i], &msg) {
+                            DroppableSend::Sent { flush_ms } => {
+                                clients[i].graphics_sent.insert(*image_id, fp);
+                                crate::graphics::timing::record_server(
+                                    crate::graphics::timing::ServerRecord {
+                                        image_id: *image_id,
+                                        bytes: data.len(),
+                                        zlib: *zlib,
+                                        place_cols: place_c,
+                                        place_rows: place_r,
+                                        ingest_ms,
+                                        encode_ms,
+                                        out_ms: flush_ms as f64,
+                                        dropped: false,
+                                    },
+                                );
+                            }
+                            DroppableSend::DroppedBusy => {
+                                clients[i].graphics_retry = true;
+                                crate::graphics::timing::record_server(
+                                    crate::graphics::timing::ServerRecord {
+                                        image_id: *image_id,
+                                        bytes: data.len(),
+                                        zlib: *zlib,
+                                        place_cols: place_c,
+                                        place_rows: place_r,
+                                        ingest_ms,
+                                        encode_ms,
+                                        out_ms: 0.0,
+                                        dropped: true,
+                                    },
+                                );
+                            }
+                            DroppableSend::DroppedCap => {
+                                clients[i].graphics_retry = true;
+                                crate::graphics::timing::record_server(
+                                    crate::graphics::timing::ServerRecord {
+                                        image_id: *image_id,
+                                        bytes: data.len(),
+                                        zlib: *zlib,
+                                        place_cols: place_c,
+                                        place_rows: place_r,
+                                        ingest_ms,
+                                        encode_ms,
+                                        out_ms: 0.0,
+                                        dropped: true,
+                                    },
+                                );
+                            }
+                            DroppableSend::Dead => {
+                                clients.remove(i);
+                                continue;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
             }
             crate::graphics::GraphicsEvent::Delete { image_id } => {
-                proto::encode_server(&ServerMsg::GraphicsDelete {
+                let msg = proto::encode_server(&ServerMsg::GraphicsDelete {
                     pane_id,
                     image_id: *image_id,
-                })
+                });
+                let del = crate::graphics::placeholder::emit_delete(*image_id);
+                forward_output_to_control_clients(clients, pane_id, &del);
+                let mut i = 0;
+                while i < clients.len() {
+                    if clients[i].session_idx == session_idx
+                        && clients[i].active_window == window_idx
+                        && !clients[i].is_control
+                        && clients[i].proto >= proto::PROTO_GRAPHICS
+                    {
+                        clients[i].graphics_sent.remove(image_id);
+                        if client_send_droppable(&mut clients[i], &msg) == DroppableSend::Dead {
+                            clients.remove(i);
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
             }
-            crate::graphics::GraphicsEvent::QueryReply { .. } => continue,
-        };
-        let mut i = 0;
-        while i < clients.len() {
-            if clients[i].session_idx == session_idx
-                && clients[i].active_window == window_idx
-                && !clients[i].is_control
-                && clients[i].proto >= proto::PROTO_GRAPHICS
-                && !client_send_droppable(&mut clients[i], &msg)
-            {
-                clients.remove(i);
-                continue;
-            }
-            i += 1;
+            crate::graphics::GraphicsEvent::QueryReply { .. } => {}
         }
     }
     Ok(())
@@ -4320,6 +4581,13 @@ fn coalesce_transmit_events(
             GraphicsEvent::Transmit { image_id, data, .. } if !data.is_empty() => {
                 if seen.insert(*image_id) {
                     out.push(ev.clone());
+                } else {
+                    crate::graphics::timing::record_drop(
+                        "server",
+                        *image_id,
+                        data.len(),
+                        "coalesce-send",
+                    );
                 }
             }
             _ => out.push(ev.clone()),
@@ -4338,12 +4606,29 @@ fn retransmit_pane_graphics(
     if client_idx >= clients.len() || clients[client_idx].proto < proto::PROTO_GRAPHICS {
         return;
     }
-    for id in pane.referenced_image_ids() {
+    // Newest first: TB leaves many placeholder ids on the grid but only the
+    // latest frame matters; sending oldest-first guaranteed DroppedBusy on
+    // every subsequent 15 MiB blob.
+    let mut ids = pane.referenced_image_ids();
+    ids.reverse();
+    let mut sent_huge = false;
+    for id in ids {
         let Some(img) = pane.images.get(id) else {
             continue;
         };
         if img.data.is_empty() {
             continue;
+        }
+        let fp = crate::graphics::store::image_fingerprint(
+            img.width, img.height, img.format, img.zlib, &img.data,
+        );
+        if clients[client_idx].graphics_sent.get(&id) == Some(&fp) {
+            continue;
+        }
+        // After one huge frame queues, stop — POLLOUT retry will continue.
+        if sent_huge && img.data.len() >= 2 * 1024 * 1024 {
+            clients[client_idx].graphics_retry = true;
+            break;
         }
         let msg = proto::encode_server(&ServerMsg::GraphicsTransmit {
             pane_id: pane.id,
@@ -4356,7 +4641,22 @@ fn retransmit_pane_graphics(
             place_rows: img.place_rows.unwrap_or(0),
             data: img.data.clone(),
         });
-        let _ = client_send_droppable(&mut clients[client_idx], &msg);
+        match client_send_droppable(&mut clients[client_idx], &msg) {
+            DroppableSend::Sent { .. } => {
+                clients[client_idx].graphics_sent.insert(id, fp);
+                if img.data.len() >= 2 * 1024 * 1024 {
+                    sent_huge = true;
+                }
+            }
+            DroppableSend::DroppedBusy | DroppableSend::DroppedCap => {
+                clients[client_idx].graphics_retry = true;
+                crate::graphics::timing::record_drop("server", id, msg.len(), "retransmit-busy");
+                if img.data.len() >= 2 * 1024 * 1024 {
+                    break;
+                }
+            }
+            DroppableSend::Dead => {}
+        }
     }
 }
 
@@ -6582,6 +6882,13 @@ fn handle_single_control_command(
                     )
                 })
                 .unwrap_or_default();
+            if format == super::capture::CaptureFormat::Graphics {
+                // Mirror to the server log so we can diagnose without
+                // scraping the control-mode %begin block.
+                for line in text.lines() {
+                    crate::log::info(&format!("gfx-capture: {line}"));
+                }
+            }
             let lines: Vec<&str> = if text.is_empty() {
                 Vec::new()
             } else {

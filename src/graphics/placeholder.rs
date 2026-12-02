@@ -310,12 +310,57 @@ pub const ROW_COLUMN_DIACRITICS: &[char] = &[
 ];
 
 /// Write a cols×rows placeholder block at the current cursor.
+///
+/// Cursor-placement Kitty commands (e.g. `kitten icat` without
+/// `--unicode-placeholder`) are normalized to unicode placeholders. If the
+/// cursor sits near the bottom of the pane, a naïve write would clip to a
+/// single row — the classic "one cyan line" symptom (placeholder fg RGB,
+/// no room for the rest of the image). Scroll the region up until the
+/// block fits, then advance the cursor to the line below the image so the
+/// next prompt does not overwrite it.
 pub fn write_placeholders(grid: &mut Grid, image_id: u32, cols: u32, rows: u32) {
     let max = ROW_COLUMN_DIACRITICS.len() as u32;
     let cols = cols.min(max).max(1) as usize;
-    let rows = rows.min(max).max(1) as usize;
+    let mut rows = rows.min(max).max(1) as usize;
+    // Fit within the scroll region height — never ask for more rows than
+    // the pane can show at once.
+    let region = grid.scroll_bottom.saturating_sub(grid.scroll_top).max(1);
+    rows = rows.min(region);
+
+    // If the block won't fit on this line, wrap to the next row.
+    if grid.cursor_col + cols > grid.cols() {
+        if grid.cursor_row + 1 >= grid.scroll_bottom {
+            grid.scroll_up(1);
+            grid.cursor_row = grid.scroll_bottom.saturating_sub(1);
+        } else {
+            grid.cursor_row += 1;
+        }
+        grid.cursor_col = 0;
+    }
+
+    // Make room below the cursor by scrolling content up and walking the
+    // start row upward until `rows` lines fit before scroll_bottom.
+    while grid.cursor_row + rows > grid.scroll_bottom {
+        if grid.cursor_row <= grid.scroll_top {
+            rows = grid.scroll_bottom.saturating_sub(grid.cursor_row).max(1);
+            break;
+        }
+        grid.scroll_up(1);
+        grid.cursor_row -= 1;
+    }
+
     let start_row = grid.cursor_row;
-    let start_col = grid.cursor_col;
+    // kitten icat defaults to align=center by printing spaces then the APC.
+    // When the APC completes in an earlier PTY read than those spaces, the
+    // cursor is still at col 0 and we'd paint left-aligned. If we're still
+    // at col 0 and the image is narrower than the pane, center it — that
+    // matches icat's default and the observed c46 vs c0 race on a 150-col
+    // grid with a 57-col image.
+    let start_col = if grid.cursor_col == 0 && cols < grid.cols() {
+        (grid.cols() - cols) / 2
+    } else {
+        grid.cursor_col
+    };
     let (r8, g8, b8) = (
         ((image_id >> 16) & 0xff) as u8,
         ((image_id >> 8) & 0xff) as u8,
@@ -324,7 +369,7 @@ pub fn write_placeholders(grid: &mut Grid, image_id: u32, cols: u32, rows: u32) 
     let fg = Color::Rgb(r8, g8, b8);
     for (row, row_mark) in ROW_COLUMN_DIACRITICS.iter().enumerate().take(rows) {
         let gr = start_row + row;
-        if gr >= grid.rows() {
+        if gr >= grid.scroll_bottom {
             break;
         }
         for (col, col_mark) in ROW_COLUMN_DIACRITICS.iter().enumerate().take(cols) {
@@ -346,6 +391,17 @@ pub fn write_placeholders(grid: &mut Grid, image_id: u32, cols: u32, rows: u32) 
                 *dst = cell;
             }
         }
+    }
+
+    // Leave the cursor on the line after the image (kitty cursor-placement
+    // default without C=1). Scroll once more if the image filled to the
+    // bottom edge.
+    let after = start_row + rows;
+    if after >= grid.scroll_bottom {
+        grid.scroll_up(1);
+        grid.move_cursor(grid.scroll_bottom.saturating_sub(1), 0);
+    } else {
+        grid.move_cursor(after, 0);
     }
 }
 
@@ -374,6 +430,131 @@ pub fn emit_transmit_and_place(
         data,
         Some((cols, rows)),
     )
+}
+
+/// Hand the blob to the outer terminal via a temp file (`t=f`) instead of
+/// inline base64. TB frames are ~10–20 MiB; writing that as APC chunks
+/// blocked the client event loop for seconds (mouse wheel / Prefix felt
+/// dead, then a burst of ANSI landed after pane switch). File + short
+/// path APC keeps the TTY write tiny.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_transmit_and_place_via_file(
+    image_id: u32,
+    width: u32,
+    height: u32,
+    format: u8,
+    zlib: bool,
+    data: &[u8],
+    cols: u32,
+    rows: u32,
+) -> std::io::Result<Vec<u8>> {
+    emit_transmit_via_file(
+        image_id,
+        width,
+        height,
+        format,
+        zlib,
+        data,
+        Some((cols, rows)),
+        true,
+    )
+}
+
+/// Like [`emit_transmit_and_place_via_file`] but places at the cursor
+/// (`a=p` without `U=1`). Used for control-mode `%output` when we
+/// synthesized unicode placeholders only on the server grid — the -CC
+/// stream never saw those cells, so virtual placement would be invisible.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_transmit_and_cursor_place_via_file(
+    image_id: u32,
+    width: u32,
+    height: u32,
+    format: u8,
+    zlib: bool,
+    data: &[u8],
+    cols: u32,
+    rows: u32,
+) -> std::io::Result<Vec<u8>> {
+    emit_transmit_via_file(
+        image_id,
+        width,
+        height,
+        format,
+        zlib,
+        data,
+        Some((cols, rows)),
+        false,
+    )
+}
+
+/// iTerm2 inline-image OSC for control-mode `%output`.
+///
+/// iTerm's `-CC` pane emulator does not reliably render Kitty `t=f` APCs
+/// (we wrote the cache files; nothing appeared). OSC 1337 is what iTerm
+/// paints. Only PNG/JPEG payloads; raw RGB/RGBA (TB) returns `None`.
+pub fn emit_iterm2_inline(cols: u32, rows: u32, data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 8 {
+        return None;
+    }
+    let is_png = data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    let is_jpeg = data[0] == 0xff && data[1] == 0xd8;
+    if !is_png && !is_jpeg {
+        return None;
+    }
+    // Keep one `%output` under the control-client suppress threshold (~2 MiB).
+    if data.len() > 1500 * 1024 {
+        return None;
+    }
+    let b64 = base64_encode(data);
+    let name = if is_png { "lrmux.png" } else { "lrmux.jpg" };
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    // iTerm advances the cursor by the image height itself — do NOT add
+    // CSI n E here or the first paint leaves an empty block of `rows`
+    // blank lines under the image.
+    Some(
+        format!(
+            "\x1b]1337;File=name={name};size={size};width={cols};height={rows};inline=1;preserveAspectRatio=1:{b64}\x07",
+            size = data.len(),
+        )
+        .into_bytes(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_transmit_via_file(
+    image_id: u32,
+    width: u32,
+    height: u32,
+    format: u8,
+    zlib: bool,
+    data: &[u8],
+    place: Option<(u32, u32)>,
+    unicode: bool,
+) -> std::io::Result<Vec<u8>> {
+    let dir = graphics_cache_dir()?;
+    let path = dir.join(format!("{image_id}.img"));
+    std::fs::write(&path, data)?;
+    let path_b64 = base64_encode(path.to_string_lossy().as_bytes());
+    let o = if zlib { ",o=z" } else { "" };
+    let mut out = format!(
+        "\x1b_Ga=t,f={format}{o},s={width},v={height},t=f,i={image_id},q=2;{path_b64}\x1b\\"
+    )
+    .into_bytes();
+    if let Some((cols, rows)) = place {
+        let u = if unicode { ",U=1" } else { "" };
+        out.extend_from_slice(
+            format!("\x1b_Ga=p{u},i={image_id},c={cols},r={rows},q=2;\x1b\\").as_bytes(),
+        );
+    }
+    Ok(out)
+}
+
+fn graphics_cache_dir() -> std::io::Result<std::path::PathBuf> {
+    let uid = unsafe { libc::getuid() };
+    let dir = std::path::PathBuf::from(format!("/tmp/lrmux-{uid}/gfx"));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 /// Transmit-only (`a=t`) then virtual place (`a=p,U=1`).
@@ -460,15 +641,60 @@ mod tests {
     #[test]
     fn placeholder_writes_id_in_fg() {
         let mut grid = Grid::new(10, 20, 100);
+        // Non-zero cursor col skips the col-0 auto-center heuristic.
+        grid.move_cursor(0, 1);
         write_placeholders(&mut grid, 0x0a0b0c, 3, 2);
-        let c = grid.cell(0, 0).unwrap();
+        let c = grid.cell(0, 1).unwrap();
         assert_eq!(c.ch, PLACEHOLDER);
         assert_eq!(c.fg, Color::Rgb(10, 11, 12));
         assert_eq!(c.mark_len, 2);
         assert_eq!(c.marks[0], ROW_COLUMN_DIACRITICS[0]);
         assert_eq!(c.marks[1], ROW_COLUMN_DIACRITICS[0]);
-        let c2 = grid.cell(0, 1).unwrap();
+        let c2 = grid.cell(0, 2).unwrap();
         assert_eq!(c2.marks[1], ROW_COLUMN_DIACRITICS[1]);
+        // Cursor advances below the block.
+        assert_eq!(grid.cursor_row, 2);
+        assert_eq!(grid.cursor_col, 0);
+    }
+
+    #[test]
+    fn placeholder_centers_when_cursor_at_col_zero() {
+        // Race: APC completes before icat's centering spaces → cursor still
+        // at col 0. Auto-center to match icat's default align=center.
+        let mut grid = Grid::new(10, 20, 100);
+        write_placeholders(&mut grid, 1, 6, 2);
+        let start = (20 - 6) / 2; // 7
+        assert!(
+            grid.cell(0, start).is_some_and(|c| c.ch == PLACEHOLDER),
+            "expected placeholder at centered col {start}"
+        );
+        assert!(
+            grid.cell(0, 0).is_none_or(|c| c.ch != PLACEHOLDER),
+            "col 0 must stay empty when auto-centering"
+        );
+    }
+
+    #[test]
+    fn placeholder_scrolls_when_cursor_at_bottom() {
+        // kitten icat at a bottom prompt used to clip to one cyan row.
+        let mut grid = Grid::new(10, 20, 100);
+        grid.move_cursor(9, 0); // last row
+        write_placeholders(&mut grid, 0x00bcd4, 4, 5);
+        let start_col = (20 - 4) / 2; // auto-center from col 0
+        let mut ph_rows = 0;
+        for r in 0..10 {
+            if grid
+                .cell(r, start_col)
+                .is_some_and(|c| c.ch == PLACEHOLDER)
+            {
+                ph_rows += 1;
+            }
+        }
+        assert_eq!(ph_rows, 5, "expected full 5-row block after scroll");
+        assert!(
+            grid.cursor_row >= 9,
+            "cursor should sit on/after last image row"
+        );
     }
 
     #[test]
@@ -479,6 +705,22 @@ mod tests {
     }
 
     #[test]
+    fn iterm2_inline_accepts_png_rejects_rgba() {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(&[0u8; 32]);
+        let seq = emit_iterm2_inline(10, 5, &png).expect("png");
+        let s = String::from_utf8_lossy(&seq);
+        assert!(s.contains("1337;File="), "{s}");
+        assert!(s.contains("inline=1"), "{s}");
+        assert!(s.contains("width=10"), "{s}");
+        // iTerm advances the cursor itself — no CSI n E (that left an empty
+        // block under the first image).
+        assert!(!s.contains("\x1b[5E"), "{s}");
+        // Raw RGBA (TB) has no PNG/JPEG magic.
+        assert!(emit_iterm2_inline(10, 5, &[0u8; 64]).is_none());
+    }
+
+    #[test]
     fn emit_preserves_png_format() {
         // kitten stream mode uses f=100; hardcoding f=32 blanked the image.
         let seq = emit_transmit_and_place(3, 10, 20, 100, false, &[1, 2, 3, 4], 2, 2);
@@ -486,5 +728,26 @@ mod tests {
         assert!(s.contains("a=t,f=100"), "{s}");
         assert!(!s.contains("f=32"), "{s}");
         assert!(s.contains("a=p,U=1,i=3,c=2,r=2"), "{s}");
+    }
+
+    #[test]
+    fn emit_via_file_is_tiny_and_roundtrips() {
+        let data = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let seq =
+            emit_transmit_and_place_via_file(9, 2, 1, 32, false, &data, 2, 1).expect("tmp write");
+        let s = String::from_utf8_lossy(&seq);
+        assert!(s.contains("t=f"), "{s}");
+        assert!(s.contains("a=p,U=1,i=9,c=2,r=1"), "{s}");
+        // Must not inline the payload as base64 chunks.
+        assert!(
+            seq.len() < 512,
+            "expected short path APC, got {}",
+            seq.len()
+        );
+        // File should contain the raw bytes.
+        let dir = graphics_cache_dir().unwrap();
+        let path = dir.join("9.img");
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        let _ = std::fs::remove_file(path);
     }
 }

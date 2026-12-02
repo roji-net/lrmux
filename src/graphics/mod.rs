@@ -7,6 +7,7 @@
 pub mod kitty;
 pub mod placeholder;
 pub mod store;
+pub mod timing;
 
 pub use kitty::GraphicsEvent;
 pub use store::ImageStore;

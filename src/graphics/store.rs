@@ -19,6 +19,37 @@ pub struct StoredImage {
     pub place_rows: Option<u32>,
 }
 
+/// Cheap fingerprint so we can skip resending an unchanged blob to a
+/// client that already has it (window-switch snapshot path).
+pub fn image_fingerprint(width: u32, height: u32, format: u8, zlib: bool, data: &[u8]) -> u64 {
+    let mut h = width as u64;
+    h = h
+        .wrapping_mul(0x9e3779b97f4a7c15)
+        .wrapping_add(height as u64);
+    h = h
+        .wrapping_mul(0x9e3779b97f4a7c15)
+        .wrapping_add(((format as u64) << 8) | u64::from(zlib));
+    h = h
+        .wrapping_mul(0x9e3779b97f4a7c15)
+        .wrapping_add(data.len() as u64);
+    if let Some(&b) = data.first() {
+        h = h.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(b as u64);
+    }
+    if let Some(&b) = data.last() {
+        h = h.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(b as u64);
+    }
+    // Mix a couple of midpoint bytes so flat frames still differ by content.
+    if data.len() > 16 {
+        h = h
+            .wrapping_mul(0x9e3779b97f4a7c15)
+            .wrapping_add(data[data.len() / 2] as u64);
+        h = h
+            .wrapping_mul(0x9e3779b97f4a7c15)
+            .wrapping_add(data[data.len() / 3] as u64);
+    }
+    h
+}
+
 #[derive(Debug, Default)]
 pub struct ImageStore {
     images: HashMap<u32, StoredImage>,

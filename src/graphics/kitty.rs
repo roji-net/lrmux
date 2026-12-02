@@ -119,11 +119,20 @@ fn finalize(keys: HashMap<String, String>, payload: Vec<u8>) -> Vec<GraphicsEven
     match action {
         GraphicsAction::Query => {
             // Kitty: try to load, reply OK/error, do NOT store.
-            // Lying with OK for t=s made terminal-browser commit to shm and
-            // then go blank when we dropped the frames.
-            let reply = match load_image_bytes(&keys, &payload) {
-                Ok(_) => format!("\x1b_Gi={image_id};OK\x1b\\"),
-                Err(msg) => format!("\x1b_Gi={image_id};{msg}\x1b\\"),
+            // Never claim POSIX shm (`t=s`) works under the mux: TB's slot
+            // reuse races with PTY buffering (we unlink on read; TB reuses
+            // `/px-…-N` before the APC is drained), which produced
+            // `Gi=1;EBADF:Failed to open shared memory` and made TB stick
+            // to Shared then paint blank. Failing the probe pushes TB to
+            // file/inline instead.
+            let medium = keys.get("t").map(|s| s.as_str()).unwrap_or("d");
+            let reply = if medium == "s" {
+                format!("\x1b_Gi={image_id};EBADF:Failed to open shared memory\x1b\\")
+            } else {
+                match load_image_bytes(&keys, &payload) {
+                    Ok(_) => format!("\x1b_Gi={image_id};OK\x1b\\"),
+                    Err(msg) => format!("\x1b_Gi={image_id};{msg}\x1b\\"),
+                }
             };
             vec![GraphicsEvent::QueryReply {
                 bytes: reply.into_bytes(),
@@ -137,7 +146,9 @@ fn finalize(keys: HashMap<String, String>, payload: Vec<u8>) -> Vec<GraphicsEven
             let rows = keys.get("r").and_then(|s| s.parse().ok());
             let virtual_u = keys.get("U").map(|s| s == "1").unwrap_or(false);
             if virtual_u {
-                // Placement only — image data already transmitted.
+                // Placement only — image data already transmitted. The child
+                // (TB) writes U+10EEEE cells itself; do NOT synthesize or we
+                // scroll a full-pane block every frame (appear→scroll→vanish).
                 vec![GraphicsEvent::Transmit {
                     image_id,
                     width: 0,
@@ -147,7 +158,7 @@ fn finalize(keys: HashMap<String, String>, payload: Vec<u8>) -> Vec<GraphicsEven
                     data: Vec::new(),
                     place_cols: cols,
                     place_rows: rows,
-                    need_placeholders: cols.is_some() && rows.is_some(),
+                    need_placeholders: false,
                 }]
             } else {
                 Vec::new()
@@ -175,12 +186,14 @@ fn finalize(keys: HashMap<String, String>, payload: Vec<u8>) -> Vec<GraphicsEven
             let cols = keys.get("c").and_then(|s| s.parse().ok());
             let rows = keys.get("r").and_then(|s| s.parse().ok());
             let need_placeholders = match action {
-                GraphicsAction::TransmitAndDisplay if virtual_u => cols.is_some() && rows.is_some(),
+                // U=1: placeholders arrive in the VT stream (TB). Synthesizing
+                // them again forced scroll_up on a 150×44 block every frame.
+                GraphicsAction::TransmitAndDisplay if virtual_u => false,
                 GraphicsAction::TransmitAndDisplay => {
                     // Cursor placement — normalize to unicode placeholders.
                     true
                 }
-                _ => virtual_u && cols.is_some() && rows.is_some(),
+                _ => false,
             };
             vec![GraphicsEvent::Transmit {
                 image_id,
@@ -227,9 +240,9 @@ fn feature_query_reply(image_id: u32, e: &str, keys: &HashMap<String, String>) -
         if keys.get("C").map(|s| s.as_str()) == Some("1") {
             // We don't suppress cursor movement specially; omit C if unsure.
         }
-        // Direct + file + shm + temp we can attempt.
+        // Direct + file + temp. Omit `t=s` — see Query handler (shm races).
         if let Some(t) = keys.get("t")
-            && matches!(t.as_str(), "d" | "f" | "t" | "s")
+            && matches!(t.as_str(), "d" | "f" | "t")
         {
             parts.push(format!("t={t}"));
         }
@@ -549,7 +562,8 @@ mod tests {
                 assert_eq!(*image_id, 7);
                 assert_eq!(*place_cols, Some(2));
                 assert_eq!(*place_rows, Some(2));
-                assert!(*need_placeholders);
+                // U=1 cells come from the VT stream — do not synthesize.
+                assert!(!*need_placeholders);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -671,9 +685,9 @@ mod shm_smoke {
     }
 
     #[test]
-    fn query_t_s_missing_shm_returns_error_not_ok() {
-        // terminal-browser probes t=s; a false OK made it commit to shm and
-        // then render blank when frames were dropped.
+    fn query_t_s_always_rejects_under_mux() {
+        // a=q for t=s always fails (even if shm exists) so TB does not
+        // commit to Shared — slot reuse races with PTY buffering.
         // Payload "L25vcGU=" is base64 for "/nope".
         let mut p = KittyParser::new();
         let ev = p.feed_apc_body(b"a=q,i=42,s=1,v=1,t=s,f=24;L25vcGU=");
@@ -683,7 +697,7 @@ mod shm_smoke {
                 let s = String::from_utf8_lossy(bytes);
                 assert!(s.contains("i=42"), "{s}");
                 assert!(!s.contains(";OK"), "{s}");
-                assert!(s.contains("EBADF") || s.contains("Failed"), "{s}");
+                assert!(s.contains("EBADF"), "{s}");
             }
             other => panic!("unexpected {other:?}"),
         }

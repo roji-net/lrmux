@@ -144,9 +144,14 @@ impl Renderer {
         // If we wrote anything, hide the cursor before writing and show it
         // after, to prevent the user from seeing the cursor jump around
         // as cells are written sequentially.
+        //
+        // Also disable DECAWM for the paint: writing the last column of the
+        // bottom viewport row with wrap on scrolls the DECSTBM region up by
+        // one (TB's full-pane placeholders looked "too big" / top bar gone).
+        // Status bar / copy-mode already use ?7l for the same reason.
         let cell_wrote = !buf.is_empty();
         if cell_wrote {
-            buf.insert_str(0, "\x1b[?25l");
+            buf.insert_str(0, "\x1b[?25l\x1b[?7l");
         }
 
         // Handle cursor — only show if within the viewport.
@@ -245,4 +250,32 @@ pub(crate) fn emit_sgr(buf: &mut String, fg: Color, bg: Color, attrs: Attr) {
     }
 
     buf.push('m');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::Cell;
+
+    #[test]
+    fn paint_disables_decawm_to_avoid_bottom_row_scroll() {
+        let mut grid = Grid::new(3, 4, 100);
+        if let Some(c) = grid.cell_mut(2, 3) {
+            *c = Cell {
+                ch: 'X',
+                ..Cell::blank()
+            };
+        }
+        grid.mark_dirty(2);
+        let mut renderer = Renderer::new(3, 4);
+        renderer.set_viewport(3, 4);
+        let mut out = Vec::new();
+        renderer.render(&mut out, &mut grid).unwrap();
+        let s = String::from_utf8_lossy(&out);
+        assert!(
+            s.contains("\u{1b}[?7l"),
+            "expected DECAWM off during paint: {s:?}"
+        );
+        assert!(s.contains('X'), "expected painted cell: {s:?}");
+    }
 }

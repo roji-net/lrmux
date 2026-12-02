@@ -283,8 +283,9 @@ impl CopyMode {
     ) -> io::Result<()> {
         let cols = grid.cols().min(term_cols);
 
-        // Clear screen.
-        stdout.write_all(b"\x1b[2J\x1b[H")?;
+        // Clear screen. DECAWM off: last-column writes on the bottom row
+        // must not wrap and scroll the DECSTBM content region.
+        stdout.write_all(b"\x1b[?7l\x1b[2J\x1b[H")?;
 
         // Render each visible row.
         // Track SGR state to avoid emitting it for every cell.

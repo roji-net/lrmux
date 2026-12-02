@@ -210,7 +210,7 @@ enum CliAction {
     },
     /// `kill-window -t <target>`
     KillWindow(cmd::Target),
-    /// `capture-pane -t <target> [-p] [-c|--colors] [-S/-E/--scrollback] [-H] [--format …] …`
+    /// `capture-pane -t <target> [-p] [-c|--colors] [-S/-E/--scrollback] [-H] [--format ascii|ansi|html|markdown|graphics] …`
     CapturePane {
         server: Option<String>,
         target: Option<String>,

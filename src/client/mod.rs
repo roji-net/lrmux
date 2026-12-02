@@ -474,6 +474,16 @@ pub fn run(
     // Kitty image blobs keyed by image id (from GraphicsTransmit).
     let mut graphics_images: std::collections::HashMap<u32, ClientImage> =
         std::collections::HashMap::new();
+    // Ids whose cache entry changed and still need a TTY emit. Coalesced so
+    // a scroll burst only paints the latest frame, and skipped entirely when
+    // the id is not on the current grid (switched pane — avoids dumping a
+    // late APC onto the shell as ANSI noise).
+    let mut graphics_dirty: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // When the oldest still-dirty id was first marked (for defer timing).
+    let mut graphics_dirty_since: Option<std::time::Instant> = None;
+    let mut graphics_last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
 
     // Install SIGWINCH handler so terminal resizes are detected.
     install_winch_handler();
@@ -651,6 +661,11 @@ pub fn run(
         if let Some(ref ka) = keepalive {
             timeout_ms = timeout_ms.min(ka.poll_timeout_ms(std::time::Instant::now()));
         }
+        // Wake in time to paint a rate-limited graphics frame.
+        if !graphics_dirty.is_empty() {
+            let wait = GRAPHICS_MIN_EMIT_INTERVAL.saturating_sub(graphics_last_emit.elapsed());
+            timeout_ms = timeout_ms.min(wait.as_millis() as i32).max(0);
+        }
         let ret = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
         if ret < 0 {
             let err = io::Error::last_os_error();
@@ -664,6 +679,19 @@ pub fn run(
         // release it; the staged bytes are picked up below.
         input_filter.flush_expired();
         mouse_decoder.flush_expired();
+
+        // Rate-limited graphics flush even when the socket is quiet (a
+        // dirty id arrived earlier and was deferred by the fps cap).
+        if !graphics_dirty.is_empty() {
+            flush_dirty_graphics(
+                &mut graphics_dirty,
+                &mut graphics_dirty_since,
+                &graphics_images,
+                &grid.composite,
+                &mut graphics_last_emit,
+                false,
+            );
+        }
 
         // Check if flash message expired.
         if let Some(deadline) = flash_deadline
@@ -1547,11 +1575,18 @@ pub fn run(
                             );
                             let mut stdout = client_stdout();
                             let view_rows = term_rows.saturating_sub(1);
+                            // `\x1b[2J` clears Kitty images on the outer TTY,
+                            // so any GraphicsTransmit that arrived just before
+                            // this snapshot is wiped. Re-emit from our cache
+                            // after the clear — also covers window-switch
+                            // when the server skips resending a blob we
+                            // already have.
                             if grid.pane_count() > 1 {
                                 write!(stdout, "\x1b[r\x1b[2J\x1b[H")?;
                             } else {
                                 write!(stdout, "\x1b[r\x1b[2J\x1b[H\x1b[1;{}r", view_rows.max(1))?;
                             }
+                            reemit_cached_graphics(&mut stdout, &grid.composite, &graphics_images);
                             renderer.render(&mut stdout, &mut grid.composite)?;
                             render_filler(
                                 &mut stdout,
@@ -1739,6 +1774,15 @@ pub fn run(
                             place_rows,
                             data,
                         } => {
+                            // Cache only — emit is coalesced/rate-limited
+                            // after the message batch so we never block the
+                            // poll loop on a 17 MiB inline APC write.
+                            let fp = crate::graphics::store::image_fingerprint(
+                                width, height, format, zlib, &data,
+                            );
+                            let unchanged = graphics_images
+                                .get(&image_id)
+                                .is_some_and(|img| img.fingerprint == fp);
                             graphics_images.insert(
                                 image_id,
                                 ClientImage {
@@ -1749,27 +1793,28 @@ pub fn run(
                                     place_cols,
                                     place_rows,
                                     data: data.clone(),
+                                    fingerprint: fp,
                                 },
                             );
-                            let seq = crate::graphics::placeholder::emit_transmit_and_place(
-                                image_id,
-                                width,
-                                height,
-                                format,
-                                zlib,
-                                &data,
-                                place_cols.max(1),
-                                place_rows.max(1),
-                            );
-                            let mut stdout = client_stdout();
-                            let _ = stdout.write_all(&seq);
-                            let _ = stdout.flush();
+                            // Skip re-emit when the server retransmits an
+                            // identical blob (snapshot path); a=p on clear
+                            // covers visibility.
+                            if !unchanged
+                                && graphics_dirty.insert(image_id)
+                                && graphics_dirty_since.is_none()
+                            {
+                                graphics_dirty_since = Some(std::time::Instant::now());
+                            }
                         }
                         ServerMsg::GraphicsDelete {
                             pane_id: _,
                             image_id,
                         } => {
                             graphics_images.remove(&image_id);
+                            graphics_dirty.remove(&image_id);
+                            if graphics_dirty.is_empty() {
+                                graphics_dirty_since = None;
+                            }
                             let seq = crate::graphics::placeholder::emit_delete(image_id);
                             let mut stdout = client_stdout();
                             let _ = stdout.write_all(&seq);
@@ -1816,6 +1861,16 @@ pub fn run(
                         )?;
                     }
                 }
+                // Paint coalesced Kitty frames after grid cells so
+                // placeholders exist; skip ids not on this view.
+                flush_dirty_graphics(
+                    &mut graphics_dirty,
+                    &mut graphics_dirty_since,
+                    &graphics_images,
+                    &grid.composite,
+                    &mut graphics_last_emit,
+                    false,
+                );
             } else if last == 0 {
                 // Server closed the connection (EOF).
                 if ended {
@@ -1975,6 +2030,134 @@ struct ClientImage {
     place_cols: u32,
     place_rows: u32,
     data: Vec<u8>,
+    fingerprint: u64,
+}
+
+/// Image ids encoded in placeholder fg RGB on `grid`.
+fn placeholder_ids_on_grid(grid: &crate::grid::Grid) -> std::collections::BTreeSet<u32> {
+    use crate::grid::Color;
+    let mut ids = std::collections::BTreeSet::new();
+    for row in 0..grid.rows() {
+        let Some(cells) = grid.row(row) else {
+            continue;
+        };
+        for cell in cells {
+            if !cell.is_kitty_placeholder() {
+                continue;
+            }
+            if let Color::Rgb(r, g, b) = cell.fg {
+                ids.insert(((r as u32) << 16) | ((g as u32) << 8) | (b as u32));
+            }
+        }
+    }
+    ids
+}
+
+/// Re-place cached Kitty images for placeholders on `grid` after a screen
+/// clear. Unicode-placeholder images stay in the outer terminal's image
+/// store across `\x1b[2J`; only the cells disappear. A tiny `a=p,U=1` is
+/// enough to bind them again — re-uploading the ~17 MiB TB blob was what
+/// made window-switch back to the browser take multiple seconds.
+fn reemit_cached_graphics(
+    out: &mut impl std::io::Write,
+    grid: &crate::grid::Grid,
+    images: &std::collections::HashMap<u32, ClientImage>,
+) {
+    for id in placeholder_ids_on_grid(grid) {
+        let Some(img) = images.get(&id) else {
+            continue;
+        };
+        let c = img.place_cols.max(1);
+        let r = img.place_rows.max(1);
+        let _ = write!(out, "\x1b_Ga=p,U=1,i={id},c={c},r={r},q=2;\x1b\\");
+    }
+}
+
+/// Cap outer-TTY graphics updates so scroll bursts stay interactive.
+const GRAPHICS_MIN_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Emit dirty cached images to the outer TTY (via temp file, not inline
+/// base64). Drops ids that are not on the current grid (switched away).
+/// When `force` is false, respects [`GRAPHICS_MIN_EMIT_INTERVAL`].
+fn flush_dirty_graphics(
+    dirty: &mut std::collections::HashSet<u32>,
+    dirty_since: &mut Option<std::time::Instant>,
+    images: &std::collections::HashMap<u32, ClientImage>,
+    grid: &crate::grid::Grid,
+    last_emit: &mut std::time::Instant,
+    force: bool,
+) {
+    if dirty.is_empty() {
+        return;
+    }
+    if !force && last_emit.elapsed() < GRAPHICS_MIN_EMIT_INTERVAL {
+        return;
+    }
+    let defer_ms = dirty_since
+        .map(|t| crate::graphics::timing::duration_ms(t.elapsed()))
+        .unwrap_or(0.0);
+    let visible = placeholder_ids_on_grid(grid);
+    // Drop stale ids for panes we are not viewing — emitting them after a
+    // Prefix window switch painted APC junk onto the shell.
+    let before = dirty.len();
+    dirty.retain(|id| visible.contains(id));
+    for _ in 0..before.saturating_sub(dirty.len()) {
+        crate::graphics::timing::record_drop("client", 0, 0, "not-visible");
+    }
+    if dirty.is_empty() {
+        *dirty_since = None;
+        return;
+    }
+    let ids: Vec<u32> = dirty.drain().collect();
+    *dirty_since = None;
+    let mut stdout = client_stdout();
+    for id in ids {
+        let Some(img) = images.get(&id) else {
+            continue;
+        };
+        if img.data.is_empty() {
+            continue;
+        }
+        let prep_t0 = std::time::Instant::now();
+        let seq = match crate::graphics::placeholder::emit_transmit_and_place_via_file(
+            id,
+            img.width,
+            img.height,
+            img.format,
+            img.zlib,
+            &img.data,
+            img.place_cols.max(1),
+            img.place_rows.max(1),
+        ) {
+            Ok(seq) => seq,
+            Err(_) => {
+                // Fallback to inline if /tmp is unusable.
+                crate::graphics::placeholder::emit_transmit_and_place(
+                    id,
+                    img.width,
+                    img.height,
+                    img.format,
+                    img.zlib,
+                    &img.data,
+                    img.place_cols.max(1),
+                    img.place_rows.max(1),
+                )
+            }
+        };
+        let prep_ms = crate::graphics::timing::duration_ms(prep_t0.elapsed());
+        let tty_t0 = std::time::Instant::now();
+        let _ = stdout.write_all(&seq);
+        let _ = stdout.flush();
+        let tty_ms = crate::graphics::timing::duration_ms(tty_t0.elapsed());
+        crate::graphics::timing::record_client(crate::graphics::timing::ClientRecord {
+            image_id: id,
+            bytes: img.data.len(),
+            prep_ms,
+            tty_ms,
+            defer_ms,
+        });
+    }
+    *last_emit = std::time::Instant::now();
 }
 
 /// How many recent reconnect errors the overlay keeps (and always

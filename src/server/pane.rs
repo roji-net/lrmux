@@ -160,10 +160,22 @@ pub struct Pane {
     gfx_pending: Vec<u8>,
     /// Assembles chunked Kitty transmits (`m=1`…`m=0`) across PTY reads.
     gfx_parser: crate::graphics::kitty::KittyParser,
-    /// Next image id when the child omits `i=` (kitten stream mode).
+    /// Next outer image id allocated for Unicode placeholders / client
+    /// emits. Child apps (icat, TB) often reuse `i=1`; we map each new
+    /// blob to a fresh outer id so the previous Kitty image is not shown
+    /// under the new placeholders.
     next_image_id: u32,
+    /// Child Kitty `i=` → current outer image id.
+    child_to_outer_image: std::collections::HashMap<u32, u32>,
     /// Graphics events produced since the last drain.
     pending_graphics: Vec<crate::graphics::GraphicsEvent>,
+    /// Placeholder writes deferred until the end of a PTY drain so any
+    /// centering spaces in the same burst are parsed first. Flushed in
+    /// `process_pty_output` after the read loop.
+    deferred_placeholders: Vec<(u32, u32, u32)>, // image_id, cols, rows
+    /// Wall time spent extracting/applying Kitty graphics in the last
+    /// `process_pty_output` call (`LRMUX_GFX_TIMING`).
+    gfx_ingest: std::time::Duration,
 }
 
 impl Pane {
@@ -198,7 +210,7 @@ impl Pane {
         env: &[(String, String)],
     ) -> Self {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let cmd = command.trim();
+        let cmd = wrap_tmux_compat_command(command.trim());
         let argv = vec![
             CString::new(shell).unwrap(),
             // Combined `-ci` matches the working manual repro (`zsh -ci '…'`).
@@ -261,15 +273,46 @@ impl Pane {
             gfx_pending: Vec::new(),
             gfx_parser: crate::graphics::kitty::KittyParser::new(),
             next_image_id: 1,
+            child_to_outer_image: std::collections::HashMap::new(),
             pending_graphics: Vec::new(),
+            deferred_placeholders: Vec::new(),
+            gfx_ingest: std::time::Duration::ZERO,
         }
     }
 
     /// Drain graphics events produced by recent PTY output.
     /// Coalesces blob transmits so only the latest frame per `image_id`
     /// is shipped (terminal-browser paints many full-window frames/sec).
-    pub fn take_graphics_events(&mut self) -> Vec<crate::graphics::GraphicsEvent> {
-        coalesce_graphics_events(std::mem::take(&mut self.pending_graphics))
+    ///
+    /// Also returns the accumulated Kitty ingest time since the previous
+    /// drain (`LRMUX_GFX_TIMING`), then resets it.
+    pub fn take_graphics_events(
+        &mut self,
+    ) -> (Vec<crate::graphics::GraphicsEvent>, std::time::Duration) {
+        let ingest = std::mem::take(&mut self.gfx_ingest);
+        (
+            coalesce_graphics_events(std::mem::take(&mut self.pending_graphics)),
+            ingest,
+        )
+    }
+
+    /// Next outer image id (diagnostics / `capture-pane --format graphics`).
+    pub fn next_image_id_for_diag(&self) -> u32 {
+        self.next_image_id
+    }
+
+    /// Child Kitty `i=` → outer id map, formatted for diagnostics.
+    pub fn child_to_outer_for_diag(&self) -> String {
+        if self.child_to_outer_image.is_empty() {
+            return "(empty)".into();
+        }
+        let mut pairs: Vec<_> = self.child_to_outer_image.iter().collect();
+        pairs.sort_by_key(|(k, _)| *k);
+        pairs
+            .into_iter()
+            .map(|(c, o)| format!("{c}→{o}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Image ids referenced by Kitty placeholders currently on the grid
@@ -368,11 +411,12 @@ impl Pane {
         }
     }
 
-    /// Read PTY output, parse into grid. Returns (still_alive, raw_bytes,
-    /// unanswered_osc_queries). raw_bytes is the unprocessed output from the
-    /// PTY (for control mode forwarding). OSC 10/11 queries we can't answer
-    /// from the pane's or `palette_fallback`'s cached colors come back so the
-    /// caller can proxy them to an attached client TTY.
+    /// Read PTY output, parse into grid. Returns (still_alive, forward_bytes,
+    /// unanswered_osc_queries). `forward_bytes` is PTY output with Kitty
+    /// graphics APC/DCS stripped (for control-mode `%output` — raw graphics
+    /// base64 was thrashing iTerm -CC window titles). OSC 10/11 queries we
+    /// can't answer from the pane's or `palette_fallback`'s cached colors
+    /// come back so the caller can proxy them to an attached client TTY.
     ///
     /// All replies generated in this pass (DA/CPR + OSC answers) go out in a
     /// single write at the end: apps typically accept replies only during a
@@ -393,6 +437,8 @@ impl Pane {
         // Cap at 4MB per event so an endless producer can't starve the
         // event loop (poll refires while data remains).
         const MAX_DRAIN: usize = 4 * 1024 * 1024;
+        // Kitty APC/DCS stripped — control-mode `%output` must not carry
+        // graphics base64 (iTerm -CC was updating the window title with it).
         let mut raw = Vec::new();
         let mut osc_queries = Vec::new();
         let mut buf = [0u8; 65536];
@@ -402,7 +448,6 @@ impl Pane {
             let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) };
             if n > 0 {
                 let n = n as usize;
-                raw.extend_from_slice(&buf[..n]);
                 self.trace("OUT", &buf[..n]);
                 if let Ok(path) = std::env::var("LRMUX_VT_DUMP") {
                     use std::io::Write;
@@ -417,13 +462,25 @@ impl Pane {
                 // Extract Kitty APC / DCS tmux wrappers before VT parse —
                 // vte silently drops APC string bodies.
                 self.gfx_pending.extend_from_slice(&buf[..n]);
+                let gfx_t0 = std::time::Instant::now();
                 let (gfx_events, cleaned, leftover) = crate::graphics::kitty::extract_graphics(
                     &mut self.gfx_parser,
                     &self.gfx_pending,
                 );
                 self.gfx_pending = leftover;
-                self.apply_graphics_events(gfx_events);
+                let had_gfx = !gfx_events.is_empty();
+                // Forward graphics-stripped bytes to control mode (`%output`).
+                raw.extend_from_slice(&cleaned);
+                // Parse cleaned VT *before* synthesizing placeholders.
+                // kitten icat centers by writing spaces then the APC; if we
+                // write_placeholders first, same-chunk spaces haven't moved
+                // the cursor yet → left-aligned. Split across reads looked
+                // centered. Capture showed id@c0 vs id@c46 for the same image.
                 let parsed = vt::parse_bytes(&mut self.vt_parser, &mut self.grid, &cleaned);
+                self.apply_graphics_events(gfx_events);
+                if had_gfx {
+                    self.gfx_ingest = self.gfx_ingest.saturating_add(gfx_t0.elapsed());
+                }
                 // Replies must leave in the order the child asked: probe
                 // libraries (terminal-colorsaurus, used by devin) read
                 // responses sequentially and treat a DA-first reply as
@@ -476,8 +533,64 @@ impl Pane {
                 return Err(err);
             }
         }
+        // After all VT in this drain (including icat centering spaces),
+        // synthesize unicode placeholders at the final cursor.
+        self.flush_deferred_placeholders();
+        // TB writes placeholders with child `i=` in fg RGB; we ship blobs
+        // under the outer id — rewrite so cells match GraphicsTransmit.
+        self.rewrite_child_placeholder_ids();
+        // Full-width last-row paints leave wrap_pending; the next print
+        // would scroll the toolbar off. CUP normally clears it — SGR after
+        // TB's placeholder grid does not.
+        self.grid.clear_wrap_pending();
         let _ = self.flush_deferred_replies();
         Ok((alive, raw, osc_queries))
+    }
+
+    fn flush_deferred_placeholders(&mut self) {
+        use crate::graphics::placeholder;
+        let pending = std::mem::take(&mut self.deferred_placeholders);
+        for (image_id, cols, rows) in pending {
+            placeholder::write_placeholders(&mut self.grid, image_id, cols, rows);
+        }
+    }
+
+    /// Rewrite Kitty placeholder fg RGB from child `i=` to our outer id.
+    fn rewrite_child_placeholder_ids(&mut self) {
+        use crate::grid::Color;
+        if self.child_to_outer_image.is_empty() {
+            return;
+        }
+        for row in 0..self.grid.rows() {
+            let Some(cells) = self.grid.row_mut(row) else {
+                continue;
+            };
+            let mut dirty = false;
+            for cell in cells.iter_mut() {
+                if !cell.is_kitty_placeholder() {
+                    continue;
+                }
+                let Color::Rgb(r, g, b) = cell.fg else {
+                    continue;
+                };
+                let id = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                let Some(&outer) = self.child_to_outer_image.get(&id) else {
+                    continue;
+                };
+                if outer == id {
+                    continue;
+                }
+                cell.fg = Color::Rgb(
+                    ((outer >> 16) & 0xff) as u8,
+                    ((outer >> 8) & 0xff) as u8,
+                    (outer & 0xff) as u8,
+                );
+                dirty = true;
+            }
+            if dirty {
+                self.grid.mark_dirty(row);
+            }
+        }
     }
 
     fn queue_waiting_xtwinops(&mut self, kind: vt::XtwinopsQuery) {
@@ -965,12 +1078,11 @@ impl Pane {
     /// Collect dirty rows as (row_index, cells) pairs for protocol transmission.
     fn apply_graphics_events(&mut self, events: Vec<crate::graphics::GraphicsEvent>) {
         use crate::graphics::GraphicsEvent;
-        use crate::graphics::placeholder;
         use crate::graphics::store::StoredImage;
         for ev in events {
             match ev {
                 GraphicsEvent::Transmit {
-                    mut image_id,
+                    image_id: child_id,
                     width,
                     height,
                     format,
@@ -980,12 +1092,29 @@ impl Pane {
                     place_rows,
                     need_placeholders,
                 } => {
-                    // kitten stream mode often omits `i=`; unicode placeholders
-                    // encode the id in fg RGB, so 0 would collide / look blank.
-                    if image_id == 0 && !data.is_empty() {
-                        image_id = self.next_image_id;
+                    // Child apps reuse Kitty `i=` (TB often stays on `i=1`).
+                    // Reuse the outer id for that child id so frames update
+                    // in place — a fresh outer every blob forced a full
+                    // placeholder rewrite + scroll (TB flicker). Anonymous
+                    // (i=0) still gets a new outer per blob. Do NOT Delete
+                    // on replace — Delete raced DroppedBusy into black.
+                    // Cell RGB still carries the child id; rewrite after VT.
+                    let has_blob = !data.is_empty();
+                    let image_id = if child_id != 0 {
+                        *self
+                            .child_to_outer_image
+                            .entry(child_id)
+                            .or_insert_with(|| {
+                                let o = self.next_image_id;
+                                self.next_image_id = self.next_image_id.saturating_add(1).max(1);
+                                o
+                            })
+                    } else {
+                        // Anonymous (i=0): new outer every blob / place.
+                        let o = self.next_image_id;
                         self.next_image_id = self.next_image_id.saturating_add(1).max(1);
-                    }
+                        o
+                    };
                     let cols = place_cols.or_else(|| {
                         // Prefer pixel→cell math when we know the outer cell size.
                         if width > 0
@@ -1013,7 +1142,7 @@ impl Pane {
                                 .max(1),
                         )
                     });
-                    if !data.is_empty() || width > 0 {
+                    if has_blob || width > 0 {
                         self.images.insert(
                             image_id,
                             StoredImage {
@@ -1042,9 +1171,9 @@ impl Pane {
                         );
                     }
                     if need_placeholders && let (Some(c), Some(r)) = (cols, rows) {
-                        placeholder::write_placeholders(&mut self.grid, image_id, c, r);
+                        // Defer until end of PTY drain — see deferred_placeholders.
+                        self.deferred_placeholders.push((image_id, c, r));
                     }
-                    let has_blob = !data.is_empty();
                     let ev = GraphicsEvent::Transmit {
                         image_id,
                         width,
@@ -1078,9 +1207,13 @@ impl Pane {
                     }
                 }
                 GraphicsEvent::Delete { image_id } => {
-                    self.images.remove(image_id);
+                    let outer = self
+                        .child_to_outer_image
+                        .remove(&image_id)
+                        .unwrap_or(image_id);
+                    self.images.remove(outer);
                     self.pending_graphics
-                        .push(GraphicsEvent::Delete { image_id });
+                        .push(GraphicsEvent::Delete { image_id: outer });
                 }
                 GraphicsEvent::QueryReply { bytes } => {
                     self.queue_ready_reply(bytes);
@@ -1358,6 +1491,54 @@ mod tests {
     }
 
     #[test]
+    fn reused_child_image_id_reuses_outer_id() {
+        // TB reuses Kitty i=1 every frame. Fresh outer ids forced a full
+        // placeholder rewrite + scroll (appear→vanish flicker). Keep one
+        // outer per child id and update the blob in place — no Delete.
+        use crate::graphics::GraphicsEvent;
+        let mut pane = cat_pane();
+        let blob = |n: u8| GraphicsEvent::Transmit {
+            image_id: 1,
+            width: 1,
+            height: 1,
+            format: 24,
+            zlib: false,
+            data: vec![n; 3],
+            place_cols: Some(1),
+            place_rows: Some(1),
+            need_placeholders: false,
+        };
+        pane.apply_graphics_events(vec![blob(0x11)]);
+        let (ev1, _) = pane.take_graphics_events();
+        pane.apply_graphics_events(vec![blob(0x22)]);
+        let (ev2, _) = pane.take_graphics_events();
+        let pick = |events: &[GraphicsEvent]| {
+            let mut outs = Vec::new();
+            let mut deletes = Vec::new();
+            for e in events {
+                match e {
+                    GraphicsEvent::Transmit { image_id, data, .. } => {
+                        outs.push((*image_id, data[0]));
+                    }
+                    GraphicsEvent::Delete { image_id } => deletes.push(*image_id),
+                    _ => {}
+                }
+            }
+            (outs, deletes)
+        };
+        let (o1, d1) = pick(&ev1);
+        let (o2, d2) = pick(&ev2);
+        assert_eq!(o1.len(), 1, "first frame: {ev1:?}");
+        assert_eq!(o2.len(), 1, "second frame: {ev2:?}");
+        assert_eq!(o1[0].0, o2[0].0, "same child i= must reuse outer");
+        assert_eq!(o1[0].1, 0x11);
+        assert_eq!(o2[0].1, 0x22);
+        assert!(d1.is_empty() && d2.is_empty(), "no auto-delete: {d1:?} {d2:?}");
+        let stored = pane.images.get(o1[0].0).expect("store has outer");
+        assert_eq!(stored.data[0], 0x22, "store holds latest blob");
+    }
+
+    #[test]
     fn ansi_input_seq_len_recognizes_osc() {
         let osc = b"\x1b]11;rgb:0000/0000/0000\x07";
         assert_eq!(ansi_input_seq_len(osc), Some(osc.len()));
@@ -1613,6 +1794,18 @@ mod tests {
     }
 
     #[test]
+    fn wrap_tmux_compat_command_prepends_shim_when_enabled() {
+        crate::config::set_tmux_compat(true);
+        let wrapped = super::wrap_tmux_compat_command("terminal-browser open https://x");
+        assert!(
+            wrapped.contains("export PATH=") && wrapped.contains("terminal-browser open https://x"),
+            "{wrapped}"
+        );
+        crate::config::set_tmux_compat(false);
+        assert_eq!(super::wrap_tmux_compat_command("echo hi"), "echo hi");
+    }
+
+    #[test]
     fn coalesce_keeps_latest_blob_per_image_id() {
         use crate::graphics::GraphicsEvent;
         let events = vec![
@@ -1666,6 +1859,26 @@ mod tests {
             GraphicsEvent::Transmit { image_id: 2, .. }
         ));
     }
+}
+
+/// Prepend our `tmux` shim to PATH inside `$SHELL -ci <command>` so macOS
+/// `path_helper` / interactive rc cannot put Homebrew's real `tmux` first.
+/// Real tmux against an lrmux `$TMUX` socket prints `server exited unexpectedly`.
+fn wrap_tmux_compat_command(command: &str) -> String {
+    if !crate::config::tmux_compat() {
+        return command.to_string();
+    }
+    let Some(bin) = ensure_tmux_shim() else {
+        return command.to_string();
+    };
+    format!(
+        "export PATH='{}:'\"${{PATH:-/usr/bin:/bin}}\"; \
+         hash -r 2>/dev/null; \
+         unalias tmux 2>/dev/null; \
+         unset -f tmux 2>/dev/null; \
+         {command}",
+        bin.display()
+    )
 }
 
 /// Extra env exported to pane children in tmux-compat mode
@@ -1763,6 +1976,13 @@ fn coalesce_graphics_events(
             GraphicsEvent::Transmit { image_id, data, .. } if !data.is_empty() => {
                 if seen_blobs.insert(*image_id) {
                     out.push(ev);
+                } else {
+                    crate::graphics::timing::record_drop(
+                        "server",
+                        *image_id,
+                        data.len(),
+                        "coalesce",
+                    );
                 }
             }
             _ => out.push(ev),

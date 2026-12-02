@@ -224,6 +224,8 @@ pub struct NetworkConfig {
     pub keepalive_secs: u64,
     /// After sending a Ping, disconnect (server) or enter reconnect
     /// overlay (client) if no traffic arrives within this many seconds.
+    /// Default is 15 minutes so VPN/DNS flaps and dynamic-IP churn do not
+    /// kill long-lived attaches mid-reconnect.
     #[serde(default = "default_keepalive_timeout_secs")]
     pub keepalive_timeout_secs: u64,
 }
@@ -233,7 +235,7 @@ fn default_keepalive_secs() -> u64 {
 }
 
 fn default_keepalive_timeout_secs() -> u64 {
-    15
+    15 * 60
 }
 
 fn default_discovery_port() -> u16 {
