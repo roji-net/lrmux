@@ -317,8 +317,27 @@ pub const ROW_COLUMN_DIACRITICS: &[char] = &[
 /// single row — the classic "one cyan line" symptom (placeholder fg RGB,
 /// no room for the rest of the image). Scroll the region up until the
 /// block fits, then advance the cursor to the line below the image so the
+/// Where placeholders landed and how much the grid scrolled to make room.
+/// `-CC` uses `scrolls_before` + `start_col` (CSI S + CHA) so iTerm keeps
+/// vertical stream order; absolute CUP caused bottom-of-screen overlaps.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaceholderPlacement {
+    pub image_id: u32,
+    pub start_row: usize,
+    pub start_col: usize,
+    pub cols: usize,
+    pub rows: usize,
+    /// `scroll_up` calls before painting (must be mirrored to -CC TTY).
+    pub scrolls_before: u32,
+}
+
 /// next prompt does not overwrite it.
-pub fn write_placeholders(grid: &mut Grid, image_id: u32, cols: u32, rows: u32) {
+pub fn write_placeholders(
+    grid: &mut Grid,
+    image_id: u32,
+    cols: u32,
+    rows: u32,
+) -> PlaceholderPlacement {
     let max = ROW_COLUMN_DIACRITICS.len() as u32;
     let cols = cols.min(max).max(1) as usize;
     let mut rows = rows.min(max).max(1) as usize;
@@ -326,11 +345,13 @@ pub fn write_placeholders(grid: &mut Grid, image_id: u32, cols: u32, rows: u32) 
     // the pane can show at once.
     let region = grid.scroll_bottom.saturating_sub(grid.scroll_top).max(1);
     rows = rows.min(region);
+    let mut scrolls_before = 0u32;
 
     // If the block won't fit on this line, wrap to the next row.
     if grid.cursor_col + cols > grid.cols() {
         if grid.cursor_row + 1 >= grid.scroll_bottom {
             grid.scroll_up(1);
+            scrolls_before += 1;
             grid.cursor_row = grid.scroll_bottom.saturating_sub(1);
         } else {
             grid.cursor_row += 1;
@@ -346,6 +367,7 @@ pub fn write_placeholders(grid: &mut Grid, image_id: u32, cols: u32, rows: u32) 
             break;
         }
         grid.scroll_up(1);
+        scrolls_before += 1;
         grid.cursor_row -= 1;
     }
 
@@ -399,9 +421,20 @@ pub fn write_placeholders(grid: &mut Grid, image_id: u32, cols: u32, rows: u32) 
     let after = start_row + rows;
     if after >= grid.scroll_bottom {
         grid.scroll_up(1);
+        // iTerm OSC 1337 already advances by image height — do not mirror
+        // this trailing scroll on -CC (would leave a blank gap).
         grid.move_cursor(grid.scroll_bottom.saturating_sub(1), 0);
     } else {
         grid.move_cursor(after, 0);
+    }
+
+    PlaceholderPlacement {
+        image_id,
+        start_row,
+        start_col,
+        cols,
+        rows,
+        scrolls_before,
     }
 }
 
@@ -662,8 +695,10 @@ mod tests {
         // Race: APC completes before icat's centering spaces → cursor still
         // at col 0. Auto-center to match icat's default align=center.
         let mut grid = Grid::new(10, 20, 100);
-        write_placeholders(&mut grid, 1, 6, 2);
+        let place = write_placeholders(&mut grid, 1, 6, 2);
         let start = (20 - 6) / 2; // 7
+        assert_eq!(place.start_col, start);
+        assert_eq!(place.scrolls_before, 0);
         assert!(
             grid.cell(0, start).is_some_and(|c| c.ch == PLACEHOLDER),
             "expected placeholder at centered col {start}"
@@ -672,6 +707,19 @@ mod tests {
             grid.cell(0, 0).is_none_or(|c| c.ch != PLACEHOLDER),
             "col 0 must stay empty when auto-centering"
         );
+    }
+
+    #[test]
+    fn placeholder_at_bottom_reports_scrolls_before() {
+        let mut grid = Grid::new(10, 20, 100);
+        grid.move_cursor(9, 0); // last row — 5-row image needs room
+        let place = write_placeholders(&mut grid, 2, 4, 5);
+        assert!(
+            place.scrolls_before > 0,
+            "expected scrolls_before>0 at bottom, got {}",
+            place.scrolls_before
+        );
+        assert_eq!(place.start_col, (20 - 4) / 2);
     }
 
     #[test]

@@ -4058,7 +4058,12 @@ fn accept_new_client(
             // Like real tmux -CC, emit the initial state right away —
             // silence after the DCS makes iTerm2 think tmux is hung.
             if is_control {
-                send_control_initial_state(clients.last_mut().unwrap(), sessions);
+                let ci = clients.len() - 1;
+                send_control_initial_state(&mut clients[ci], sessions);
+                // Replay PNG/JPEG as OSC 1337 — control clients never get
+                // GraphicsTransmit, so without this reattach shows empty
+                // placeholders forever.
+                reinject_cc_graphics(clients, ci, sessions);
             }
         }
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -4479,16 +4484,18 @@ fn send_graphics_to_window_viewers(
                         out_ms: 0.0,
                         dropped: false,
                     });
-                    // CUP to the placeholder origin so -CC matches the
-                    // centered grid (icat default), not always col 0.
-                    let mut cc_seq = Vec::with_capacity(seq.len() + 16);
-                    if let Some((row, col)) = pane.placeholder_origin(*image_id) {
-                        let _ = write!(
-                            cc_seq,
-                            "\x1b[{};{}H",
-                            row.saturating_add(1),
-                            col.saturating_add(1)
-                        );
+                    // Mirror grid placement onto the -CC TTY without absolute
+                    // CUP (that overlapped images at the bottom prompt):
+                    // scroll up if write_placeholders did, then CHA to the
+                    // centered column. iTerm advances vertically by itself.
+                    let mut cc_seq = Vec::with_capacity(seq.len() + 24);
+                    if let Some(place) = pane.recent_placement(*image_id) {
+                        if place.scrolls_before > 0 {
+                            let _ = write!(cc_seq, "\x1b[{}S", place.scrolls_before);
+                        }
+                        let _ = write!(cc_seq, "\x1b[{}G", place.start_col.saturating_add(1));
+                    } else if let Some((_, col)) = pane.placeholder_origin(*image_id) {
+                        let _ = write!(cc_seq, "\x1b[{}G", col.saturating_add(1));
                     }
                     cc_seq.extend_from_slice(&seq);
                     forward_output_to_control_clients(clients, pane_id, &cc_seq);
@@ -6070,6 +6077,89 @@ fn send_control_initial_state(client: &mut ClientConn, sessions: &[Session]) {
         // %layout-change @N layout visible-layout flags
         send_control_notify(client, &layout_change_notify(window));
         send_control_notify(client, &window_pane_changed_notify(window));
+    }
+}
+
+/// Re-paint Kitty images for a freshly attached `-CC` client via OSC 1337.
+/// Absolute CUP is OK here: iTerm rebuilds the pane from capture/history
+/// and we bind pixels onto the placeholder cells.
+fn reinject_cc_graphics(clients: &mut [ClientConn], client_idx: usize, sessions: &[Session]) {
+    if client_idx >= clients.len() || !clients[client_idx].is_control {
+        return;
+    }
+    let si = clients[client_idx].session_idx;
+    if si >= sessions.len() {
+        return;
+    }
+    let wi = clients[client_idx]
+        .active_window
+        .min(sessions[si].windows.len().saturating_sub(1));
+    if sessions[si].windows.is_empty() {
+        return;
+    }
+    let window = &sessions[si].windows[wi];
+    for pane in &window.panes {
+        for id in pane.referenced_image_ids() {
+            let Some(img) = pane.images.get(id) else {
+                continue;
+            };
+            if img.data.is_empty() {
+                continue;
+            }
+            let cols = img.place_cols.unwrap_or(0).max(1);
+            let rows = img.place_rows.unwrap_or(0).max(1);
+            let Some(osc) = crate::graphics::placeholder::emit_iterm2_inline(cols, rows, &img.data)
+            else {
+                continue;
+            };
+            let mut seq = Vec::with_capacity(osc.len() + 16);
+            if let Some((row, col)) = pane.placeholder_origin(id) {
+                let _ = write!(
+                    seq,
+                    "\x1b[{};{}H",
+                    row.saturating_add(1),
+                    col.saturating_add(1)
+                );
+            }
+            seq.extend_from_slice(&osc);
+            crate::log::info(&format!(
+                "cc gfx reinject pane=%{} id={id} {} → OSC 1337",
+                pane.id,
+                crate::graphics::timing::fmt_bytes(img.data.len()),
+            ));
+            forward_output_to_one_control(&mut clients[client_idx], pane.id, &seq);
+        }
+    }
+}
+
+/// Like [`forward_output_to_control_clients`] but for a single control client
+/// (reattach replay must not spam every `-CC` session).
+fn forward_output_to_one_control(client: &mut ClientConn, pane_id: u32, raw: &[u8]) {
+    if !client.is_control || client.suppressed {
+        return;
+    }
+    let pane_id_str = format!("%{pane_id}");
+    let mut offset = 0;
+    while offset < raw.len() {
+        let mut end = (offset + 256 * 1024).min(raw.len());
+        if end < raw.len() {
+            let tail = super::pane::incomplete_utf8_tail_len(&raw[offset..end]);
+            if tail > 0 && tail < end - offset {
+                end -= tail;
+            }
+        }
+        let chunk = &raw[offset..end];
+        offset = end;
+        let line = format!("%output {} {}", pane_id_str, escape_output(chunk));
+        if client.outbuf.len() + line.len() > CLIENT_SUPPRESS_HIGH {
+            client.suppressed = true;
+            send_control_notify(
+                client,
+                "%message lrmux: high output detected — press any key to resume",
+            );
+            return;
+        }
+        send_control_notify(client, &line);
     }
 }
 

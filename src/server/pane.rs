@@ -173,6 +173,8 @@ pub struct Pane {
     /// centering spaces in the same burst are parsed first. Flushed in
     /// `process_pty_output` after the read loop.
     deferred_placeholders: Vec<(u32, u32, u32)>, // image_id, cols, rows
+    /// Placements from the last deferred flush (for -CC OSC 1337 positioning).
+    recent_placements: Vec<crate::graphics::placeholder::PlaceholderPlacement>,
     /// Wall time spent extracting/applying Kitty graphics in the last
     /// `process_pty_output` call (`LRMUX_GFX_TIMING`).
     gfx_ingest: std::time::Duration,
@@ -276,6 +278,7 @@ impl Pane {
             child_to_outer_image: std::collections::HashMap::new(),
             pending_graphics: Vec::new(),
             deferred_placeholders: Vec::new(),
+            recent_placements: Vec::new(),
             gfx_ingest: std::time::Duration::ZERO,
         }
     }
@@ -581,9 +584,23 @@ impl Pane {
     fn flush_deferred_placeholders(&mut self) {
         use crate::graphics::placeholder;
         let pending = std::mem::take(&mut self.deferred_placeholders);
+        self.recent_placements.clear();
         for (image_id, cols, rows) in pending {
-            placeholder::write_placeholders(&mut self.grid, image_id, cols, rows);
+            let place = placeholder::write_placeholders(&mut self.grid, image_id, cols, rows);
+            self.recent_placements.push(place);
         }
+    }
+
+    /// Placement for `image_id` if still cached from the last flush.
+    pub fn recent_placement(
+        &self,
+        image_id: u32,
+    ) -> Option<crate::graphics::placeholder::PlaceholderPlacement> {
+        self.recent_placements
+            .iter()
+            .rev()
+            .find(|p| p.image_id == image_id)
+            .copied()
     }
 
     /// Rewrite Kitty placeholder fg RGB from child `i=` to our outer id.
