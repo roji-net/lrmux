@@ -337,6 +337,37 @@ impl Pane {
         ids.into_iter().collect()
     }
 
+    /// Top-left cell of a Kitty placeholder id on the grid (after deferred
+    /// write + auto-center). Used to CUP before -CC OSC 1337 so iTerm
+    /// paints where the grid thinks the image is (not always col 0).
+    pub fn placeholder_origin(&self, image_id: u32) -> Option<(usize, usize)> {
+        use crate::grid::Color;
+        let mut best: Option<(usize, usize)> = None;
+        for row in 0..self.grid.rows() {
+            let Some(cells) = self.grid.row(row) else {
+                continue;
+            };
+            for (col, cell) in cells.iter().enumerate() {
+                if !cell.is_kitty_placeholder() {
+                    continue;
+                }
+                let Color::Rgb(r, g, b) = cell.fg else {
+                    continue;
+                };
+                let id = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                if id != image_id {
+                    continue;
+                }
+                best = Some(match best {
+                    Some((br, bc)) if (row, col) < (br, bc) => (row, col),
+                    Some(prev) => prev,
+                    None => (row, col),
+                });
+            }
+        }
+        best
+    }
+
     /// Palette learned from proxied OSC 10/11 replies (for HTML capture).
     pub fn terminal_palette(&self) -> super::capture::TerminalPalette {
         super::capture::TerminalPalette {
@@ -1533,7 +1564,10 @@ mod tests {
         assert_eq!(o1[0].0, o2[0].0, "same child i= must reuse outer");
         assert_eq!(o1[0].1, 0x11);
         assert_eq!(o2[0].1, 0x22);
-        assert!(d1.is_empty() && d2.is_empty(), "no auto-delete: {d1:?} {d2:?}");
+        assert!(
+            d1.is_empty() && d2.is_empty(),
+            "no auto-delete: {d1:?} {d2:?}"
+        );
         let stored = pane.images.get(o1[0].0).expect("store has outer");
         assert_eq!(stored.data[0], 0x22, "store holds latest blob");
     }

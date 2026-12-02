@@ -1576,17 +1576,31 @@ pub fn run(
                             let mut stdout = client_stdout();
                             let view_rows = term_rows.saturating_sub(1);
                             // `\x1b[2J` clears Kitty images on the outer TTY,
-                            // so any GraphicsTransmit that arrived just before
-                            // this snapshot is wiped. Re-emit from our cache
-                            // after the clear — also covers window-switch
-                            // when the server skips resending a blob we
-                            // already have.
+                            // so a=p alone leaves empty placeholders. Mark
+                            // every visible cached id dirty and force a full
+                            // re-upload (covers attach after -CC, Refresh,
+                            // and Transmit+Snapshot split across batches).
                             if grid.pane_count() > 1 {
                                 write!(stdout, "\x1b[r\x1b[2J\x1b[H")?;
                             } else {
                                 write!(stdout, "\x1b[r\x1b[2J\x1b[H\x1b[1;{}r", view_rows.max(1))?;
                             }
-                            reemit_cached_graphics(&mut stdout, &grid.composite, &graphics_images);
+                            for id in placeholder_ids_on_grid(&grid.composite) {
+                                if graphics_images.contains_key(&id) {
+                                    graphics_dirty.insert(id);
+                                }
+                            }
+                            if graphics_dirty_since.is_none() && !graphics_dirty.is_empty() {
+                                graphics_dirty_since = Some(std::time::Instant::now());
+                            }
+                            flush_dirty_graphics(
+                                &mut graphics_dirty,
+                                &mut graphics_dirty_since,
+                                &graphics_images,
+                                &grid.composite,
+                                &mut graphics_last_emit,
+                                true,
+                            );
                             renderer.render(&mut stdout, &mut grid.composite)?;
                             render_filler(
                                 &mut stdout,
@@ -2051,26 +2065,6 @@ fn placeholder_ids_on_grid(grid: &crate::grid::Grid) -> std::collections::BTreeS
         }
     }
     ids
-}
-
-/// Re-place cached Kitty images for placeholders on `grid` after a screen
-/// clear. Unicode-placeholder images stay in the outer terminal's image
-/// store across `\x1b[2J`; only the cells disappear. A tiny `a=p,U=1` is
-/// enough to bind them again — re-uploading the ~17 MiB TB blob was what
-/// made window-switch back to the browser take multiple seconds.
-fn reemit_cached_graphics(
-    out: &mut impl std::io::Write,
-    grid: &crate::grid::Grid,
-    images: &std::collections::HashMap<u32, ClientImage>,
-) {
-    for id in placeholder_ids_on_grid(grid) {
-        let Some(img) = images.get(&id) else {
-            continue;
-        };
-        let c = img.place_cols.max(1);
-        let r = img.place_rows.max(1);
-        let _ = write!(out, "\x1b_Ga=p,U=1,i={id},c={c},r={r},q=2;\x1b\\");
-    }
 }
 
 /// Cap outer-TTY graphics updates so scroll bursts stay interactive.

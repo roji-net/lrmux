@@ -2612,7 +2612,22 @@ pub fn run(
         // tick; now ship any Kitty frames collected from PTY reads.
         let mut gfx_panes: Vec<(usize, usize, u32)> = Vec::new();
         for (si, wi, pane_id, gfx, ingest) in pending_gfx {
-            let _ = send_graphics_to_window_viewers(&mut clients, si, wi, pane_id, &gfx, ingest);
+            if si < sessions.len()
+                && wi < sessions[si].windows.len()
+                && let Some(pi) = sessions[si].windows[wi]
+                    .panes
+                    .iter()
+                    .position(|p| p.id == pane_id)
+            {
+                let _ = send_graphics_to_window_viewers(
+                    &mut clients,
+                    si,
+                    wi,
+                    &sessions[si].windows[wi].panes[pi],
+                    &gfx,
+                    ingest,
+                );
+            }
             if !gfx_panes.contains(&(si, wi, pane_id)) {
                 gfx_panes.push((si, wi, pane_id));
             }
@@ -3298,6 +3313,9 @@ fn send_snapshot_to_client(client: &mut ClientConn, sessions: &[Session]) -> io:
                         client.graphics_sent.insert(id, fp);
                     }
                     DroppableSend::DroppedBusy | DroppableSend::DroppedCap => {
+                        // Same as live path: POLLOUT must retry or attach
+                        // after -CC leaves permanent empty placeholders.
+                        client.graphics_retry = true;
                         crate::graphics::timing::record_drop(
                             "server",
                             id,
@@ -4390,13 +4408,14 @@ fn send_graphics_to_window_viewers(
     clients: &mut Vec<ClientConn>,
     session_idx: usize,
     window_idx: usize,
-    pane_id: u32,
+    pane: &crate::server::pane::Pane,
     events: &[crate::graphics::GraphicsEvent],
     ingest: std::time::Duration,
 ) -> io::Result<()> {
     if events.is_empty() {
         return Ok(());
     }
+    let pane_id = pane.id;
     let ingest_ms = crate::graphics::timing::duration_ms(ingest);
     // Belt-and-suspenders with pane::take_graphics_events coalescing.
     let events = coalesce_transmit_events(events);
@@ -4460,7 +4479,19 @@ fn send_graphics_to_window_viewers(
                         out_ms: 0.0,
                         dropped: false,
                     });
-                    forward_output_to_control_clients(clients, pane_id, &seq);
+                    // CUP to the placeholder origin so -CC matches the
+                    // centered grid (icat default), not always col 0.
+                    let mut cc_seq = Vec::with_capacity(seq.len() + 16);
+                    if let Some((row, col)) = pane.placeholder_origin(*image_id) {
+                        let _ = write!(
+                            cc_seq,
+                            "\x1b[{};{}H",
+                            row.saturating_add(1),
+                            col.saturating_add(1)
+                        );
+                    }
+                    cc_seq.extend_from_slice(&seq);
+                    forward_output_to_control_clients(clients, pane_id, &cc_seq);
                 } else if clients.iter().any(|c| c.is_control) {
                     crate::log::info(&format!(
                         "cc gfx pane=%{pane_id} id={} {} skipped (need PNG/JPEG ≤1.5MiB for -CC/iTerm)",
