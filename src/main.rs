@@ -208,13 +208,14 @@ enum CliAction {
     },
     /// `kill-window -t <target>`
     KillWindow(cmd::Target),
-    /// `capture-pane -t <target> [-p] [-c|--colors] [--format …] [--clipboard] [--file path]`
+    /// `capture-pane -t <target> [-p] [-c|--colors] [-S/-E/--scrollback] [-H] [--format …] …`
     CapturePane {
         server: Option<String>,
         target: Option<String>,
         print: bool,
         colors: bool,
         format: crate::server::CaptureFormat,
+        capture: cmd::CaptureOpts,
         clipboard: bool,
         file: Option<String>,
     },
@@ -506,6 +507,7 @@ fn parse_args() -> CliAction {
                 print: parsed.has("p") || parsed.has("print"),
                 colors,
                 format,
+                capture: cmd::parse_capture_opts(subcmd_args, &parsed),
                 clipboard: parsed.has("clipboard"),
                 file: parsed
                     .get("file")
@@ -1316,6 +1318,7 @@ fn run() -> io::Result<()> {
             print,
             colors,
             format,
+            capture,
             clipboard,
             file,
         } => cli_capture_window(
@@ -1323,9 +1326,12 @@ fn run() -> io::Result<()> {
             target.as_deref(),
             format,
             colors,
-            print,
-            clipboard,
-            file.as_deref(),
+            capture,
+            CaptureDest {
+                print,
+                clipboard,
+                file: file.as_deref(),
+            },
         ),
         CliAction::SendKeys {
             server,
@@ -2093,6 +2099,13 @@ fn resolve_cli_session(target: &cmd::Target) -> Option<String> {
         .or_else(|| std::env::var("LRMUX_SESSION").ok())
 }
 
+/// Where `capture-pane` should emit the rendered text.
+struct CaptureDest<'a> {
+    print: bool,
+    clipboard: bool,
+    file: Option<&'a str>,
+}
+
 /// CLI: capture the content of a pane.
 ///
 /// Output destinations:
@@ -2104,9 +2117,8 @@ fn cli_capture_window(
     raw_target: Option<&str>,
     format: crate::server::CaptureFormat,
     colors: bool,
-    print: bool,
-    clipboard: bool,
-    file: Option<&str>,
+    capture: cmd::CaptureOpts,
+    dest: CaptureDest<'_>,
 ) -> io::Result<()> {
     let target = parse_cli_target(raw_target);
     let server_name = resolve_cli_server(server_flag, target.server.as_deref())?;
@@ -2125,6 +2137,7 @@ fn cli_capture_window(
         window,
         format.as_u8(),
         colors,
+        capture,
     )
     .map_err(|e| {
         // Session miss while the name matches a running server → hint `-s`.
@@ -2141,17 +2154,17 @@ fn cli_capture_window(
         }
     })?;
 
-    let to_stdout = print || (file.is_none() && !clipboard);
+    let to_stdout = dest.print || (dest.file.is_none() && !dest.clipboard);
     if to_stdout {
         print!("{content}");
         if !content.ends_with('\n') {
             println!();
         }
     }
-    if let Some(path) = file {
+    if let Some(path) = dest.file {
         std::fs::write(path, &content)?;
     }
-    if clipboard && !client::copy_mode::copy_to_clipboard(&content) {
+    if dest.clipboard && !client::copy_mode::copy_to_clipboard(&content) {
         return Err(io::Error::other(
             "clipboard: no pbcopy/wl-copy/xclip/xsel found",
         ));

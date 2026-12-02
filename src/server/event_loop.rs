@@ -1849,12 +1849,24 @@ pub fn run(
                                             colors,
                                             term_fg,
                                             term_bg,
+                                            history_mode,
+                                            line_start,
+                                            line_end,
+                                            include_headers,
                                         } => {
                                             // Name, "$id", or first session when unset.
                                             let si = find_session(&sessions, &session)
                                                 .filter(|&i| i < sessions.len());
                                             let fmt =
                                                 super::capture::CaptureFormat::from_u8(format);
+                                            let history = if history_mode != 0 {
+                                                super::capture::CaptureHistory::Range {
+                                                    start: line_start,
+                                                    end: line_end,
+                                                }
+                                            } else {
+                                                super::capture::CaptureHistory::Visible
+                                            };
                                             let reply: Result<String, String> = if let Some(si) = si
                                             {
                                                 let wi = match window {
@@ -1874,11 +1886,33 @@ pub fn run(
                                                             &sessions, &clients, si, wi, term_fg,
                                                             term_bg,
                                                         );
+                                                        let pane = sessions[si].windows[wi].pane();
+                                                        let header =
+                                                            super::capture::CaptureHeaderInfo {
+                                                                server: crate::server::server_name(
+                                                                )
+                                                                .to_string(),
+                                                                session: sessions[si].name.clone(),
+                                                                window_index: wi,
+                                                                window_name: sessions[si].windows
+                                                                    [wi]
+                                                                    .name
+                                                                    .clone(),
+                                                                pane_id: pane.id,
+                                                                cols: pane.cols,
+                                                                rows: pane.rows,
+                                                                scrollback_len: pane
+                                                                    .grid
+                                                                    .scrollback
+                                                                    .len(),
+                                                            };
                                                         Ok(super::capture::render_pane(
-                                                            sessions[si].windows[wi].pane(),
+                                                            pane,
                                                             fmt,
                                                             colors,
-                                                            false,
+                                                            history,
+                                                            include_headers,
+                                                            Some(&header),
                                                             palette,
                                                         ))
                                                     }
@@ -4475,14 +4509,23 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> io::Result<Option<ClientMsg>> {
                             "CaptureWindow term_bg truncated",
                         ));
                     }
-                    Some((data[off + 1], data[off + 2], data[off + 3]))
+                    let rgb = (data[off + 1], data[off + 2], data[off + 3]);
+                    off += 4;
+                    Some(rgb)
                 } else {
+                    off += 1;
                     None
                 };
                 (fg, bg)
+            } else if data.get(off) == Some(&0) {
+                off += 1;
+                (None, None)
             } else {
                 (None, None)
             };
+            let trailer = &data[off.min(data.len())..];
+            let (history_mode, line_start, line_end, include_headers) =
+                proto::decode_capture_window_trailer(trailer);
             ClientMsg::CaptureWindow {
                 session,
                 window,
@@ -4490,6 +4533,10 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> io::Result<Option<ClientMsg>> {
                 colors,
                 term_fg,
                 term_bg,
+                history_mode,
+                line_start,
+                line_end,
+                include_headers,
             }
         }
         0x14 => {
@@ -6144,15 +6191,7 @@ fn handle_single_control_command(
                 .get("t")
                 .or_else(|| parsed.get("target"))
                 .map(|s| s.to_string());
-            let include_scrollback = args.iter().enumerate().any(|(i, a)| {
-                let v = if a == "-S" {
-                    args.get(i + 1).map(|s| s.as_str())
-                } else {
-                    a.strip_prefix("-S")
-                };
-                v.map(|v| v == "-" || v.parse::<i64>().map(|n| n < 0).unwrap_or(false))
-                    .unwrap_or(false)
-            });
+            let caps = crate::cmd::parse_capture_opts(&args, &parsed);
             // tmux `-e` = include SGR; `-c` / `--colors` = include styles in
             // the chosen --format. Without colors, formats emit text only.
             let tmux_e = args.iter().any(|a| {
@@ -6181,13 +6220,26 @@ fn handle_single_control_command(
                         .get(si)
                         .and_then(|s| s.windows.get(wi))
                         .and_then(|w| w.panes.get(pi))
+                        .map(|p| (si, wi, p))
                 })
-                .map(|p| {
+                .map(|(si, wi, p)| {
+                    let header = super::capture::CaptureHeaderInfo {
+                        server: crate::server::server_name().to_string(),
+                        session: sessions[si].name.clone(),
+                        window_index: wi,
+                        window_name: sessions[si].windows[wi].name.clone(),
+                        pane_id: p.id,
+                        cols: p.cols,
+                        rows: p.rows,
+                        scrollback_len: p.grid.scrollback.len(),
+                    };
                     super::capture::render_pane(
                         p,
                         format,
                         colors,
-                        include_scrollback,
+                        caps.history,
+                        caps.include_headers,
+                        Some(&header),
                         super::capture::TerminalPalette::default(),
                     )
                 })

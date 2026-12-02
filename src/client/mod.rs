@@ -142,6 +142,7 @@ pub fn capture_pane(
     window: Option<u8>,
     format: u8,
     colors: bool,
+    opts: crate::cmd::CaptureOpts,
 ) -> io::Result<String> {
     let mut stream = match tcp {
         Some(addr) => ipc::connect_tcp(addr)?,
@@ -188,6 +189,16 @@ pub fn capture_pane(
             colors,
             term_fg: None,
             term_bg: None,
+            history_mode: if opts.history.is_visible_only() { 0 } else { 1 },
+            line_start: match opts.history {
+                crate::server::CaptureHistory::Range { start, .. } => start,
+                crate::server::CaptureHistory::Visible => 0,
+            },
+            line_end: match opts.history {
+                crate::server::CaptureHistory::Range { end, .. } => end,
+                crate::server::CaptureHistory::Visible => 0,
+            },
+            include_headers: opts.include_headers,
         }),
     )?;
     loop {

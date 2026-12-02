@@ -170,6 +170,106 @@ impl ParsedCmd {
     }
 }
 
+/// Parsed `-S`/`-E`/`--scrollback`/`-H` options for `capture-pane`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureOpts {
+    pub history: crate::server::CaptureHistory,
+    pub include_headers: bool,
+}
+
+/// Parse capture history/header flags (shared by CLI and control-mode).
+///
+/// - Default: visible grid only, no headers
+/// - `--scrollback` or any `-S`/`-E`: history range (defaults `-` .. `-`)
+/// - `-S -<n>` / `-E -<n>`: tmux-style indexes (negatives from end)
+/// - `-H` / `--include-headers`: prepend `#` metadata block
+pub fn parse_capture_opts(args: &[String], parsed: &ParsedCmd) -> CaptureOpts {
+    let include_headers = parsed.has("include-headers")
+        || parsed.has("H")
+        || args.iter().any(|a| {
+            a.len() >= 2
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                && a[1..].contains('H')
+        });
+
+    let start_raw = capture_line_flag(args, parsed, 'S', "S");
+    let end_raw = capture_line_flag(args, parsed, 'E', "E");
+    let want_history = parsed.has("scrollback") || start_raw.is_some() || end_raw.is_some();
+
+    let history = if want_history {
+        crate::server::CaptureHistory::Range {
+            start: parse_capture_line(start_raw.as_deref(), true),
+            end: parse_capture_line(end_raw.as_deref(), false),
+        }
+    } else {
+        crate::server::CaptureHistory::Visible
+    };
+
+    CaptureOpts {
+        history,
+        include_headers,
+    }
+}
+
+/// Backward-compatible helper: true when history is not visible-only.
+pub fn capture_includes_scrollback(args: &[String], parsed: &ParsedCmd) -> bool {
+    !parse_capture_opts(args, parsed).history.is_visible_only()
+}
+
+fn capture_line_flag(
+    args: &[String],
+    parsed: &ParsedCmd,
+    short: char,
+    key: &str,
+) -> Option<String> {
+    let prefix = format!("-{short}");
+    // Prefer glued forms (`-S-200`) and explicit next-token values
+    // (`-S -200`). `parse_flags` treats values that start with `-` as
+    // new flags, so `parsed.get("S")` is often "" for `-S -200`.
+    for (i, a) in args.iter().enumerate() {
+        if let Some(rest) = a.strip_prefix(&prefix)
+            && !rest.is_empty()
+            && (rest == "-" || rest.parse::<i64>().is_ok())
+        {
+            return Some(rest.to_string());
+        }
+        if a == &prefix {
+            if let Some(next) = args.get(i + 1)
+                && (next.as_str() == "-" || next.parse::<i64>().is_ok())
+            {
+                return Some(next.clone());
+            }
+            // Bare `-S` / `-E` with no usable value → open end.
+            return Some("-".into());
+        }
+    }
+    if let Some(v) = parsed.get(key) {
+        return Some(if v.is_empty() {
+            "-".into()
+        } else {
+            v.to_string()
+        });
+    }
+    None
+}
+
+fn parse_capture_line(raw: Option<&str>, is_start: bool) -> i32 {
+    match raw {
+        None | Some("-") | Some("") => {
+            if is_start {
+                i32::MIN
+            } else {
+                i32::MAX
+            }
+        }
+        Some(s) => s
+            .parse::<i32>()
+            .unwrap_or(if is_start { i32::MIN } else { i32::MAX }),
+    }
+}
+
 /// Parse a command line into a ParsedCmd.
 /// Supports:
 ///   -s value, -s=value       (short flag with value)
@@ -212,6 +312,8 @@ pub fn parse_flags(args: &[String]) -> ParsedCmd {
                         | "detached"
                         | "colors"
                         | "clipboard"
+                        | "scrollback"
+                        | "include-headers"
                         | "headless"
                         | "shift"
                         | "alt"
@@ -235,8 +337,8 @@ pub fn parse_flags(args: &[String]) -> ParsedCmd {
             if let Some((name, value)) = flag_part.split_once('=') {
                 cmd.flags.insert(name.to_string(), value.to_string());
             } else {
-                // Known boolean short flags: d, p, q, P
-                if matches!(flag_part, "d" | "p" | "q" | "P") {
+                // Known boolean short flags: d, p, q, P, H (capture headers)
+                if matches!(flag_part, "d" | "p" | "q" | "P" | "H") {
                     cmd.flags.insert(flag_part.to_string(), String::new());
                 } else if i + 1 < args.len() && !args[i + 1].starts_with('-') {
                     cmd.flags.insert(flag_part.to_string(), args[i + 1].clone());
@@ -445,7 +547,9 @@ mouse tracking. Useful for driving and debugging TUI apps.",
         aliases: &["capturep", "capture-window"],
         summary: "Print a pane's contents",
         usage: "    \
-lrmux capture-pane [-s <server|host:port>] -t <target> [-p] [-c|--colors] [--format ascii|ansi|html|markdown] [--clipboard] [--file <path>]",
+lrmux capture-pane [-s <server|host:port>] -t <target> [-p] [-c|--colors]\n    \
+                   [-S <start>] [-E <end>] [--scrollback] [-H|--include-headers]\n    \
+                   [--format ascii|ansi|html|markdown] [--clipboard] [--file <path>]",
         body: "\
 -s, --server <server|host:port>  Server to query (name or TCP address).\n\
                                  With several servers and no -s / nested\n\
@@ -455,6 +559,13 @@ lrmux capture-pane [-s <server|host:port>] -t <target> [-p] [-c|--colors] [--for
                                (positional target also accepted)\n\
 -p, --print                    Print to stdout\n\
 -c, --colors                   Include cell styles\n\
+-S <start>, -E <end>           History line range (tmux-compatible).\n\
+                               `-` = start/end of history; negatives count\n\
+                               from the end (`-S -100` ≈ last 100 lines).\n\
+                               Default without -S/-E is the visible grid.\n\
+--scrollback                   Shortcut for `-S - -E -` (full history)\n\
+-H, --include-headers          Prepend `#` metadata (server/session/pane/\n\
+                               size/time) — useful for batch captures\n\
 --format <ascii|ansi|html|markdown>\n\
 --clipboard                    Copy to the system clipboard\n\
 --file <path>                  Write to a file",
@@ -1488,5 +1599,59 @@ mod tests {
             .is_err()
         );
         assert!(build_input_events(&parse_flags(&["click".into(), "notanum".into()])).is_err());
+    }
+
+    #[test]
+    fn capture_scrollback_flag_parsing() {
+        use crate::server::CaptureHistory;
+
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        let vis = parse_capture_opts(&args(&["-p"]), &parse_flags(&args(&["-p"])));
+        assert_eq!(vis.history, CaptureHistory::Visible);
+        assert!(!vis.include_headers);
+
+        let full = parse_capture_opts(
+            &args(&["--scrollback"]),
+            &parse_flags(&args(&["--scrollback"])),
+        );
+        assert_eq!(full.history, CaptureHistory::full());
+
+        let last = parse_capture_opts(&args(&["-S", "-200"]), &parse_flags(&args(&["-S", "-200"])));
+        assert_eq!(
+            last.history,
+            CaptureHistory::Range {
+                start: -200,
+                end: i32::MAX
+            }
+        );
+
+        let range = parse_capture_opts(
+            &args(&["-S", "10", "-E", "-1"]),
+            &parse_flags(&args(&["-S", "10", "-E", "-1"])),
+        );
+        assert_eq!(range.history, CaptureHistory::Range { start: 10, end: -1 });
+
+        let hdr = parse_capture_opts(&args(&["-H"]), &parse_flags(&args(&["-H"])));
+        assert!(hdr.include_headers);
+        assert_eq!(hdr.history, CaptureHistory::Visible);
+
+        let glued = parse_capture_opts(&args(&["-S-50"]), &parse_flags(&args(&["-S-50"])));
+        assert_eq!(
+            glued.history,
+            CaptureHistory::Range {
+                start: -50,
+                end: i32::MAX
+            }
+        );
+
+        assert!(capture_includes_scrollback(
+            &args(&["-S", "0"]),
+            &parse_flags(&args(&["-S", "0"]))
+        ));
+        assert!(!capture_includes_scrollback(
+            &args(&[]),
+            &parse_flags(&args(&[]))
+        ));
     }
 }
