@@ -683,10 +683,7 @@ mod tests {
         let start_col = (20 - 4) / 2; // auto-center from col 0
         let mut ph_rows = 0;
         for r in 0..10 {
-            if grid
-                .cell(r, start_col)
-                .is_some_and(|c| c.ch == PLACEHOLDER)
-            {
+            if grid.cell(r, start_col).is_some_and(|c| c.ch == PLACEHOLDER) {
                 ph_rows += 1;
             }
         }
