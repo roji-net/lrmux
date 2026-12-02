@@ -13,6 +13,54 @@ use std::path::PathBuf;
 /// Global pane ID counter (tmux uses %N format).
 static PANE_ID: AtomicU32 = AtomicU32::new(0);
 
+/// Outer-TTY pixel geometry (from a client's CSI 14t/16t probe,
+/// `TIOCGWINSZ`, or `LRMUX_INIT_PIXELS` at server fork).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PixelGeometry {
+    pub cell_w: u16,
+    pub cell_h: u16,
+    pub win_w: u16,
+    pub win_h: u16,
+}
+
+impl PixelGeometry {
+    pub fn is_usable(&self) -> bool {
+        self.cell_w > 0 && self.cell_h > 0
+    }
+}
+
+/// Server-wide cell pixel size used for every new/resized pane PTY.
+/// `kitten icat` (and friends) read `TIOCGWINSZ` and abort when
+/// `ws_xpixel`/`ws_ypixel` are 0 — so this must be set before spawn when
+/// possible (`LRMUX_INIT_PIXELS`), and refreshed from attached clients.
+static SERVER_PIXEL_GEO: std::sync::Mutex<Option<PixelGeometry>> = std::sync::Mutex::new(None);
+
+pub fn set_server_pixel_geo(geo: PixelGeometry) {
+    if geo.is_usable() {
+        *SERVER_PIXEL_GEO.lock().unwrap() = Some(geo);
+    }
+}
+
+pub fn server_pixel_geo() -> Option<PixelGeometry> {
+    *SERVER_PIXEL_GEO.lock().unwrap()
+}
+
+fn pty_size_for(rows: u16, cols: u16) -> PtySize {
+    match server_pixel_geo() {
+        Some(g) if g.is_usable() => PtySize::with_cell_pixels(rows, cols, g.cell_w, g.cell_h),
+        _ => PtySize::cells(rows, cols),
+    }
+}
+
+/// Push current server pixel geometry into an existing pane's PTY
+/// (SIGWINCH) without changing the cell grid.
+pub fn apply_pixel_geo_to_pty(pane: &Pane) {
+    let size = pty_size_for(pane.rows, pane.cols);
+    if size.xpixel > 0 && size.ypixel > 0 {
+        pane.pty.resize(size);
+    }
+}
+
 /// Max time a query reply waits for the pane tty to leave cooked mode
 /// before being dropped. Apps accept query replies only during a short
 /// window after probing (devin ~150-200ms); a reply injected later lands in
@@ -20,6 +68,10 @@ static PANE_ID: AtomicU32 = AtomicU32::new(0);
 /// deadline it's better to stay silent — a terminal that never answers is
 /// something apps already handle via their own timeout.
 const REPLY_DEFER_MAX: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// XTWINOPS 14t/16t often race the client's attach-time pixel probe
+/// (`new-server -- kitten icat …`). Hold longer so geometry can land.
+const XTWINOPS_DEFER_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Minimum latency before a locally-generated reply is delivered. Real
 /// terminals answer a query several ms after receiving it; a reply written
@@ -48,12 +100,20 @@ enum ReplySlot {
         code: u8,
         bell: bool,
     },
+    /// XTWINOPS 14/16 waiting for an attached client's pixel geometry.
+    WaitingXtwinops {
+        earliest: std::time::Instant,
+        deadline: std::time::Instant,
+        kind: vt::XtwinopsQuery,
+    },
 }
 
 impl ReplySlot {
     fn deadline(&self) -> std::time::Instant {
         match self {
-            ReplySlot::Ready { deadline, .. } | ReplySlot::Waiting { deadline, .. } => *deadline,
+            ReplySlot::Ready { deadline, .. }
+            | ReplySlot::Waiting { deadline, .. }
+            | ReplySlot::WaitingXtwinops { deadline, .. } => *deadline,
         }
     }
 }
@@ -94,6 +154,30 @@ pub struct Pane {
     /// a DA-first reply means "color query unsupported" and leaves the
     /// real color replies to render as typed text in the app).
     deferred_replies: Vec<ReplySlot>,
+    /// Kitty graphics images for this pane.
+    pub images: crate::graphics::ImageStore,
+    /// Incomplete APC/DCS prefix held across PTY reads.
+    gfx_pending: Vec<u8>,
+    /// Assembles chunked Kitty transmits (`m=1`…`m=0`) across PTY reads.
+    gfx_parser: crate::graphics::kitty::KittyParser,
+    /// Next outer image id allocated for Unicode placeholders / client
+    /// emits. Child apps (icat, TB) often reuse `i=1`; we map each new
+    /// blob to a fresh outer id so the previous Kitty image is not shown
+    /// under the new placeholders.
+    next_image_id: u32,
+    /// Child Kitty `i=` → current outer image id.
+    child_to_outer_image: std::collections::HashMap<u32, u32>,
+    /// Graphics events produced since the last drain.
+    pending_graphics: Vec<crate::graphics::GraphicsEvent>,
+    /// Placeholder writes deferred until the end of a PTY drain so any
+    /// centering spaces in the same burst are parsed first. Flushed in
+    /// `process_pty_output` after the read loop.
+    deferred_placeholders: Vec<(u32, u32, u32)>, // image_id, cols, rows
+    /// Placements from the last deferred flush (for -CC OSC 1337 positioning).
+    recent_placements: Vec<crate::graphics::placeholder::PlaceholderPlacement>,
+    /// Wall time spent extracting/applying Kitty graphics in the last
+    /// `process_pty_output` call (`LRMUX_GFX_TIMING`).
+    gfx_ingest: std::time::Duration,
 }
 
 impl Pane {
@@ -128,7 +212,7 @@ impl Pane {
         env: &[(String, String)],
     ) -> Self {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let cmd = command.trim();
+        let cmd = wrap_tmux_compat_command(command.trim());
         let argv = vec![
             CString::new(shell).unwrap(),
             // Combined `-ci` matches the working manual repro (`zsh -ci '…'`).
@@ -158,7 +242,7 @@ impl Pane {
         // stable across renames, unlike the session name.
         extra_env.push(("LRMUX_SESSION".into(), format!("${session_id}")));
         extra_env.extend(env.iter().cloned());
-        let pty = Pty::spawn(argv, PtySize { rows, cols }, cwd, &extra_env);
+        let pty = Pty::spawn(argv, pty_size_for(rows, cols), cwd, &extra_env);
 
         let mut trace = open_pane_trace(id);
         if let Some(ref mut f) = trace {
@@ -187,7 +271,104 @@ impl Pane {
             trace,
             trace_start: std::time::Instant::now(),
             deferred_replies: Vec::new(),
+            images: crate::graphics::ImageStore::default(),
+            gfx_pending: Vec::new(),
+            gfx_parser: crate::graphics::kitty::KittyParser::new(),
+            next_image_id: 1,
+            child_to_outer_image: std::collections::HashMap::new(),
+            pending_graphics: Vec::new(),
+            deferred_placeholders: Vec::new(),
+            recent_placements: Vec::new(),
+            gfx_ingest: std::time::Duration::ZERO,
         }
+    }
+
+    /// Drain graphics events produced by recent PTY output.
+    /// Coalesces blob transmits so only the latest frame per `image_id`
+    /// is shipped (terminal-browser paints many full-window frames/sec).
+    ///
+    /// Also returns the accumulated Kitty ingest time since the previous
+    /// drain (`LRMUX_GFX_TIMING`), then resets it.
+    pub fn take_graphics_events(
+        &mut self,
+    ) -> (Vec<crate::graphics::GraphicsEvent>, std::time::Duration) {
+        let ingest = std::mem::take(&mut self.gfx_ingest);
+        (
+            coalesce_graphics_events(std::mem::take(&mut self.pending_graphics)),
+            ingest,
+        )
+    }
+
+    /// Next outer image id (diagnostics / `capture-pane --format graphics`).
+    pub fn next_image_id_for_diag(&self) -> u32 {
+        self.next_image_id
+    }
+
+    /// Child Kitty `i=` → outer id map, formatted for diagnostics.
+    pub fn child_to_outer_for_diag(&self) -> String {
+        if self.child_to_outer_image.is_empty() {
+            return "(empty)".into();
+        }
+        let mut pairs: Vec<_> = self.child_to_outer_image.iter().collect();
+        pairs.sort_by_key(|(k, _)| *k);
+        pairs
+            .into_iter()
+            .map(|(c, o)| format!("{c}→{o}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Image ids referenced by Kitty placeholders currently on the grid
+    /// (fg RGB encodes the id). Used to bound attach/retransmit.
+    pub fn referenced_image_ids(&self) -> Vec<u32> {
+        use crate::grid::Color;
+        use std::collections::BTreeSet;
+        let mut ids = BTreeSet::new();
+        for row in 0..self.grid.rows() {
+            let Some(cells) = self.grid.row(row) else {
+                continue;
+            };
+            for cell in cells {
+                if !cell.is_kitty_placeholder() {
+                    continue;
+                }
+                if let Color::Rgb(r, g, b) = cell.fg {
+                    ids.insert(((r as u32) << 16) | ((g as u32) << 8) | (b as u32));
+                }
+            }
+        }
+        ids.into_iter().collect()
+    }
+
+    /// Top-left cell of a Kitty placeholder id on the grid (after deferred
+    /// write + auto-center). Used to CUP before -CC OSC 1337 so iTerm
+    /// paints where the grid thinks the image is (not always col 0).
+    pub fn placeholder_origin(&self, image_id: u32) -> Option<(usize, usize)> {
+        use crate::grid::Color;
+        let mut best: Option<(usize, usize)> = None;
+        for row in 0..self.grid.rows() {
+            let Some(cells) = self.grid.row(row) else {
+                continue;
+            };
+            for (col, cell) in cells.iter().enumerate() {
+                if !cell.is_kitty_placeholder() {
+                    continue;
+                }
+                let Color::Rgb(r, g, b) = cell.fg else {
+                    continue;
+                };
+                let id = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                if id != image_id {
+                    continue;
+                }
+                best = Some(match best {
+                    Some((br, bc)) if (row, col) < (br, bc) => (row, col),
+                    Some(prev) => prev,
+                    None => (row, col),
+                });
+            }
+        }
+        best
     }
 
     /// Palette learned from proxied OSC 10/11 replies (for HTML capture).
@@ -264,11 +445,12 @@ impl Pane {
         }
     }
 
-    /// Read PTY output, parse into grid. Returns (still_alive, raw_bytes,
-    /// unanswered_osc_queries). raw_bytes is the unprocessed output from the
-    /// PTY (for control mode forwarding). OSC 10/11 queries we can't answer
-    /// from the pane's or `palette_fallback`'s cached colors come back so the
-    /// caller can proxy them to an attached client TTY.
+    /// Read PTY output, parse into grid. Returns (still_alive, forward_bytes,
+    /// unanswered_osc_queries). `forward_bytes` is PTY output with Kitty
+    /// graphics APC/DCS stripped (for control-mode `%output` — raw graphics
+    /// base64 was thrashing iTerm -CC window titles). OSC 10/11 queries we
+    /// can't answer from the pane's or `palette_fallback`'s cached colors
+    /// come back so the caller can proxy them to an attached client TTY.
     ///
     /// All replies generated in this pass (DA/CPR + OSC answers) go out in a
     /// single write at the end: apps typically accept replies only during a
@@ -278,6 +460,7 @@ impl Pane {
     pub fn process_pty_output(
         &mut self,
         palette_fallback: super::capture::TerminalPalette,
+        pixel_geo: Option<PixelGeometry>,
     ) -> io::Result<(bool, Vec<u8>, Vec<vt::OscColorQuery>)> {
         if self.exited {
             return Ok((false, Vec::new(), Vec::new()));
@@ -288,6 +471,8 @@ impl Pane {
         // Cap at 4MB per event so an endless producer can't starve the
         // event loop (poll refires while data remains).
         const MAX_DRAIN: usize = 4 * 1024 * 1024;
+        // Kitty APC/DCS stripped — control-mode `%output` must not carry
+        // graphics base64 (iTerm -CC was updating the window title with it).
         let mut raw = Vec::new();
         let mut osc_queries = Vec::new();
         let mut buf = [0u8; 65536];
@@ -297,7 +482,6 @@ impl Pane {
             let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) };
             if n > 0 {
                 let n = n as usize;
-                raw.extend_from_slice(&buf[..n]);
                 self.trace("OUT", &buf[..n]);
                 if let Ok(path) = std::env::var("LRMUX_VT_DUMP") {
                     use std::io::Write;
@@ -309,7 +493,28 @@ impl Pane {
                         let _ = f.write_all(&buf[..n]);
                     }
                 }
-                let parsed = vt::parse_bytes(&mut self.vt_parser, &mut self.grid, &buf[..n]);
+                // Extract Kitty APC / DCS tmux wrappers before VT parse —
+                // vte silently drops APC string bodies.
+                self.gfx_pending.extend_from_slice(&buf[..n]);
+                let gfx_t0 = std::time::Instant::now();
+                let (gfx_events, cleaned, leftover) = crate::graphics::kitty::extract_graphics(
+                    &mut self.gfx_parser,
+                    &self.gfx_pending,
+                );
+                self.gfx_pending = leftover;
+                let had_gfx = !gfx_events.is_empty();
+                // Forward graphics-stripped bytes to control mode (`%output`).
+                raw.extend_from_slice(&cleaned);
+                // Parse cleaned VT *before* synthesizing placeholders.
+                // kitten icat centers by writing spaces then the APC; if we
+                // write_placeholders first, same-chunk spaces haven't moved
+                // the cursor yet → left-aligned. Split across reads looked
+                // centered. Capture showed id@c0 vs id@c46 for the same image.
+                let parsed = vt::parse_bytes(&mut self.vt_parser, &mut self.grid, &cleaned);
+                self.apply_graphics_events(gfx_events);
+                if had_gfx {
+                    self.gfx_ingest = self.gfx_ingest.saturating_add(gfx_t0.elapsed());
+                }
                 // Replies must leave in the order the child asked: probe
                 // libraries (terminal-colorsaurus, used by devin) read
                 // responses sequentially and treat a DA-first reply as
@@ -328,6 +533,18 @@ impl Pane {
                                     osc_queries.push(q);
                                 }
                             }
+                        }
+                        vt::PendingReply::Xtwinops(q) => {
+                            if let Some(r) = self.xtwinops_reply(q, pixel_geo) {
+                                self.queue_ready_reply(r);
+                            } else if matches!(
+                                q,
+                                vt::XtwinopsQuery::WindowPixels | vt::XtwinopsQuery::CellPixels
+                            ) {
+                                // Race with attach probe — hold for geometry.
+                                self.queue_waiting_xtwinops(q);
+                            }
+                            // 18t always answers from the grid (handled above).
                         }
                     }
                 }
@@ -350,8 +567,149 @@ impl Pane {
                 return Err(err);
             }
         }
+        // After all VT in this drain (including icat centering spaces),
+        // synthesize unicode placeholders at the final cursor.
+        self.flush_deferred_placeholders();
+        // TB writes placeholders with child `i=` in fg RGB; we ship blobs
+        // under the outer id — rewrite so cells match GraphicsTransmit.
+        self.rewrite_child_placeholder_ids();
+        // Full-width last-row paints leave wrap_pending; the next print
+        // would scroll the toolbar off. CUP normally clears it — SGR after
+        // TB's placeholder grid does not.
+        self.grid.clear_wrap_pending();
         let _ = self.flush_deferred_replies();
         Ok((alive, raw, osc_queries))
+    }
+
+    fn flush_deferred_placeholders(&mut self) {
+        use crate::graphics::placeholder;
+        let pending = std::mem::take(&mut self.deferred_placeholders);
+        self.recent_placements.clear();
+        for (image_id, cols, rows) in pending {
+            let place = placeholder::write_placeholders(&mut self.grid, image_id, cols, rows);
+            self.recent_placements.push(place);
+        }
+    }
+
+    /// Placement for `image_id` if still cached from the last flush.
+    pub fn recent_placement(
+        &self,
+        image_id: u32,
+    ) -> Option<crate::graphics::placeholder::PlaceholderPlacement> {
+        self.recent_placements
+            .iter()
+            .rev()
+            .find(|p| p.image_id == image_id)
+            .copied()
+    }
+
+    /// Rewrite Kitty placeholder fg RGB from child `i=` to our outer id.
+    fn rewrite_child_placeholder_ids(&mut self) {
+        use crate::grid::Color;
+        if self.child_to_outer_image.is_empty() {
+            return;
+        }
+        for row in 0..self.grid.rows() {
+            let Some(cells) = self.grid.row_mut(row) else {
+                continue;
+            };
+            let mut dirty = false;
+            for cell in cells.iter_mut() {
+                if !cell.is_kitty_placeholder() {
+                    continue;
+                }
+                let Color::Rgb(r, g, b) = cell.fg else {
+                    continue;
+                };
+                let id = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                let Some(&outer) = self.child_to_outer_image.get(&id) else {
+                    continue;
+                };
+                if outer == id {
+                    continue;
+                }
+                cell.fg = Color::Rgb(
+                    ((outer >> 16) & 0xff) as u8,
+                    ((outer >> 8) & 0xff) as u8,
+                    (outer & 0xff) as u8,
+                );
+                dirty = true;
+            }
+            if dirty {
+                self.grid.mark_dirty(row);
+            }
+        }
+    }
+
+    fn queue_waiting_xtwinops(&mut self, kind: vt::XtwinopsQuery) {
+        let now = std::time::Instant::now();
+        self.trace("DFR", b"waiting for pixel geometry (XTWINOPS)");
+        self.deferred_replies.push(ReplySlot::WaitingXtwinops {
+            earliest: now + REPLY_MIN_DELAY,
+            deadline: now + XTWINOPS_DEFER_MAX,
+            kind,
+        });
+    }
+
+    /// Fill any WaitingXtwinops slots from freshly arrived outer geometry
+    /// (client's TermPixelGeometry). Returns true if something was filled.
+    pub fn resolve_waiting_xtwinops(&mut self, geo: PixelGeometry) -> io::Result<bool> {
+        if !geo.is_usable() {
+            return Ok(false);
+        }
+        let mut filled = false;
+        let mut i = 0;
+        while i < self.deferred_replies.len() {
+            let filled_here = match self.deferred_replies[i] {
+                ReplySlot::WaitingXtwinops {
+                    earliest,
+                    deadline,
+                    kind,
+                } => self.xtwinops_reply(kind, Some(geo)).map(|bytes| {
+                    self.deferred_replies[i] = ReplySlot::Ready {
+                        earliest,
+                        deadline,
+                        bytes,
+                    };
+                }),
+                _ => None,
+            };
+            if filled_here.is_some() {
+                filled = true;
+            }
+            i += 1;
+        }
+        if filled {
+            self.trace("DFR", b"filled waiting XTWINOPS from pixel geo");
+            self.flush_deferred_replies()?;
+        }
+        Ok(filled)
+    }
+
+    /// Answer XTWINOPS 14/16/18. Cell/window pixels need outer geometry;
+    /// character-area size comes from the pane grid.
+    fn xtwinops_reply(&self, q: vt::XtwinopsQuery, geo: Option<PixelGeometry>) -> Option<Vec<u8>> {
+        match q {
+            vt::XtwinopsQuery::TextAreaChars => {
+                let rows = self.grid.rows();
+                let cols = self.grid.cols();
+                Some(format!("\x1b[8;{rows};{cols}t").into_bytes())
+            }
+            vt::XtwinopsQuery::CellPixels => {
+                let g = geo.filter(|g| g.is_usable())?;
+                Some(format!("\x1b[6;{};{}t", g.cell_h, g.cell_w).into_bytes())
+            }
+            vt::XtwinopsQuery::WindowPixels => {
+                let g = geo.filter(|g| g.is_usable())?;
+                // Pane text area in pixels (not the full outer window) —
+                // matches what apps under a mux expect for layout.
+                let w = (self.grid.cols() as u32).saturating_mul(g.cell_w as u32);
+                let h = (self.grid.rows() as u32).saturating_mul(g.cell_h as u32);
+                let w = w.min(u32::from(u16::MAX)) as u16;
+                let h = h.min(u32::from(u16::MAX)) as u16;
+                Some(format!("\x1b[4;{h};{w}t").into_bytes())
+            }
+        }
     }
 
     /// Synthesize an OSC 10/11 reply from the pane's cached palette or the
@@ -759,13 +1117,159 @@ impl Pane {
 
     /// Resize the pane (PTY + grid).
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        self.pty.resize(PtySize { rows, cols });
+        self.pty.resize(pty_size_for(rows, cols));
         self.grid.resize(rows as usize, cols as usize);
         self.rows = rows;
         self.cols = cols;
     }
 
     /// Collect dirty rows as (row_index, cells) pairs for protocol transmission.
+    fn apply_graphics_events(&mut self, events: Vec<crate::graphics::GraphicsEvent>) {
+        use crate::graphics::GraphicsEvent;
+        use crate::graphics::store::StoredImage;
+        for ev in events {
+            match ev {
+                GraphicsEvent::Transmit {
+                    image_id: child_id,
+                    width,
+                    height,
+                    format,
+                    zlib,
+                    data,
+                    place_cols,
+                    place_rows,
+                    need_placeholders,
+                } => {
+                    // Child apps reuse Kitty `i=` (TB often stays on `i=1`).
+                    // Reuse the outer id for that child id so frames update
+                    // in place — a fresh outer every blob forced a full
+                    // placeholder rewrite + scroll (TB flicker). Anonymous
+                    // (i=0) still gets a new outer per blob. Do NOT Delete
+                    // on replace — Delete raced DroppedBusy into black.
+                    // Cell RGB still carries the child id; rewrite after VT.
+                    let has_blob = !data.is_empty();
+                    let image_id = if child_id != 0 {
+                        *self
+                            .child_to_outer_image
+                            .entry(child_id)
+                            .or_insert_with(|| {
+                                let o = self.next_image_id;
+                                self.next_image_id = self.next_image_id.saturating_add(1).max(1);
+                                o
+                            })
+                    } else {
+                        // Anonymous (i=0): new outer every blob / place.
+                        let o = self.next_image_id;
+                        self.next_image_id = self.next_image_id.saturating_add(1).max(1);
+                        o
+                    };
+                    let cols = place_cols.or_else(|| {
+                        // Prefer pixel→cell math when we know the outer cell size.
+                        if width > 0
+                            && let Some(g) = server_pixel_geo()
+                        {
+                            let cw = (g.cell_w as u32).max(1);
+                            return Some(width.div_ceil(cw).max(1));
+                        }
+                        Some(
+                            (self.cols as u32)
+                                .saturating_sub(self.grid.cursor_col as u32)
+                                .max(1),
+                        )
+                    });
+                    let rows = place_rows.or_else(|| {
+                        if height > 0
+                            && let Some(g) = server_pixel_geo()
+                        {
+                            let ch = (g.cell_h as u32).max(1);
+                            return Some(height.div_ceil(ch).max(1));
+                        }
+                        Some(
+                            (self.rows as u32)
+                                .saturating_sub(self.grid.cursor_row as u32)
+                                .max(1),
+                        )
+                    });
+                    if has_blob || width > 0 {
+                        self.images.insert(
+                            image_id,
+                            StoredImage {
+                                width,
+                                height,
+                                format,
+                                zlib,
+                                data: data.clone(),
+                                place_cols: cols,
+                                place_rows: rows,
+                            },
+                        );
+                    } else if let (Some(c), Some(r)) = (cols, rows) {
+                        // Placement-only: update geometry on existing blob.
+                        self.images.insert(
+                            image_id,
+                            StoredImage {
+                                width: 0,
+                                height: 0,
+                                format: 32,
+                                zlib: false,
+                                data: Vec::new(),
+                                place_cols: Some(c),
+                                place_rows: Some(r),
+                            },
+                        );
+                    }
+                    if need_placeholders && let (Some(c), Some(r)) = (cols, rows) {
+                        // Defer until end of PTY drain — see deferred_placeholders.
+                        self.deferred_placeholders.push((image_id, c, r));
+                    }
+                    let ev = GraphicsEvent::Transmit {
+                        image_id,
+                        width,
+                        height,
+                        format,
+                        zlib,
+                        data,
+                        place_cols: cols,
+                        place_rows: rows,
+                        need_placeholders,
+                    };
+                    // Replace any earlier pending blob for this id — no point
+                    // shipping a frame that will be overwritten this tick.
+                    if has_blob {
+                        if let Some(pos) = self.pending_graphics.iter().position(|e| {
+                            matches!(
+                                e,
+                                GraphicsEvent::Transmit {
+                                    image_id: id,
+                                    data: d,
+                                    ..
+                                } if *id == image_id && !d.is_empty()
+                            )
+                        }) {
+                            self.pending_graphics[pos] = ev;
+                        } else {
+                            self.pending_graphics.push(ev);
+                        }
+                    } else {
+                        self.pending_graphics.push(ev);
+                    }
+                }
+                GraphicsEvent::Delete { image_id } => {
+                    let outer = self
+                        .child_to_outer_image
+                        .remove(&image_id)
+                        .unwrap_or(image_id);
+                    self.images.remove(outer);
+                    self.pending_graphics
+                        .push(GraphicsEvent::Delete { image_id: outer });
+                }
+                GraphicsEvent::QueryReply { bytes } => {
+                    self.queue_ready_reply(bytes);
+                }
+            }
+        }
+    }
+
     pub fn take_dirty_rows(&mut self) -> Vec<(u16, Vec<Cell>)> {
         let dirty = self.grid.take_dirty();
         let cols = self.cols as usize;
@@ -788,6 +1292,8 @@ impl Pane {
                                         fg: c.fg,
                                         bg: c.bg,
                                         attrs: c.attrs,
+                                        marks: ['\0', '\0'],
+                                        mark_len: 0,
                                     }
                                 } else {
                                     c.clone()
@@ -817,6 +1323,8 @@ impl Pane {
                                 fg: c.fg,
                                 bg: c.bg,
                                 attrs: c.attrs,
+                                marks: ['\0', '\0'],
+                                mark_len: 0,
                             }
                         } else {
                             c.clone()
@@ -839,6 +1347,8 @@ impl Pane {
                             fg: c.fg,
                             bg: c.bg,
                             attrs: c.attrs,
+                            marks: ['\0', '\0'],
+                            mark_len: 0,
                         });
                     } else {
                         cells.push(c.clone());
@@ -879,6 +1389,8 @@ impl Pane {
                                 fg: c.fg,
                                 bg: c.bg,
                                 attrs: c.attrs,
+                                marks: ['\0', '\0'],
+                                mark_len: 0,
                             }
                         } else {
                             c.clone()
@@ -1027,6 +1539,57 @@ mod tests {
     }
 
     #[test]
+    fn reused_child_image_id_reuses_outer_id() {
+        // TB reuses Kitty i=1 every frame. Fresh outer ids forced a full
+        // placeholder rewrite + scroll (appear→vanish flicker). Keep one
+        // outer per child id and update the blob in place — no Delete.
+        use crate::graphics::GraphicsEvent;
+        let mut pane = cat_pane();
+        let blob = |n: u8| GraphicsEvent::Transmit {
+            image_id: 1,
+            width: 1,
+            height: 1,
+            format: 24,
+            zlib: false,
+            data: vec![n; 3],
+            place_cols: Some(1),
+            place_rows: Some(1),
+            need_placeholders: false,
+        };
+        pane.apply_graphics_events(vec![blob(0x11)]);
+        let (ev1, _) = pane.take_graphics_events();
+        pane.apply_graphics_events(vec![blob(0x22)]);
+        let (ev2, _) = pane.take_graphics_events();
+        let pick = |events: &[GraphicsEvent]| {
+            let mut outs = Vec::new();
+            let mut deletes = Vec::new();
+            for e in events {
+                match e {
+                    GraphicsEvent::Transmit { image_id, data, .. } => {
+                        outs.push((*image_id, data[0]));
+                    }
+                    GraphicsEvent::Delete { image_id } => deletes.push(*image_id),
+                    _ => {}
+                }
+            }
+            (outs, deletes)
+        };
+        let (o1, d1) = pick(&ev1);
+        let (o2, d2) = pick(&ev2);
+        assert_eq!(o1.len(), 1, "first frame: {ev1:?}");
+        assert_eq!(o2.len(), 1, "second frame: {ev2:?}");
+        assert_eq!(o1[0].0, o2[0].0, "same child i= must reuse outer");
+        assert_eq!(o1[0].1, 0x11);
+        assert_eq!(o2[0].1, 0x22);
+        assert!(
+            d1.is_empty() && d2.is_empty(),
+            "no auto-delete: {d1:?} {d2:?}"
+        );
+        let stored = pane.images.get(o1[0].0).expect("store has outer");
+        assert_eq!(stored.data[0], 0x22, "store holds latest blob");
+    }
+
+    #[test]
     fn ansi_input_seq_len_recognizes_osc() {
         let osc = b"\x1b]11;rgb:0000/0000/0000\x07";
         assert_eq!(ansi_input_seq_len(osc), Some(osc.len()));
@@ -1072,6 +1635,64 @@ mod tests {
         pane
     }
 
+    #[test]
+    fn xtwinops_replies_use_cell_geo_and_grid_size() {
+        let pane = cat_pane(); // 24×80
+        let geo = PixelGeometry {
+            cell_w: 10,
+            cell_h: 20,
+            win_w: 800,
+            win_h: 600,
+        };
+        assert_eq!(
+            pane.xtwinops_reply(vt::XtwinopsQuery::CellPixels, Some(geo))
+                .unwrap(),
+            b"\x1b[6;20;10t"
+        );
+        assert_eq!(
+            pane.xtwinops_reply(vt::XtwinopsQuery::WindowPixels, Some(geo))
+                .unwrap(),
+            b"\x1b[4;480;800t" // 24*20 × 80*10
+        );
+        assert_eq!(
+            pane.xtwinops_reply(vt::XtwinopsQuery::TextAreaChars, None)
+                .unwrap(),
+            b"\x1b[8;24;80t"
+        );
+        assert!(
+            pane.xtwinops_reply(vt::XtwinopsQuery::CellPixels, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn waiting_xtwinops_resolves_when_geo_arrives() {
+        // kitten icat queries 14t/16t before the attach client finishes
+        // probing — slots wait, then flush once TermPixelGeometry lands.
+        let mut pane = cat_pane();
+        pane.queue_waiting_xtwinops(vt::XtwinopsQuery::CellPixels);
+        pane.queue_waiting_xtwinops(vt::XtwinopsQuery::WindowPixels);
+        age_all(&mut pane);
+        let geo = PixelGeometry {
+            cell_w: 10,
+            cell_h: 20,
+            win_w: 800,
+            win_h: 600,
+        };
+        assert!(pane.resolve_waiting_xtwinops(geo).unwrap());
+        let out = read_master(&pane);
+        assert!(
+            out.windows(b"\x1b[6;20;10t".len())
+                .any(|w| w == b"\x1b[6;20;10t"),
+            "missing cell reply: {out:?}"
+        );
+        assert!(
+            out.windows(b"\x1b[4;480;800t".len())
+                .any(|w| w == b"\x1b[4;480;800t"),
+            "missing window reply: {out:?}"
+        );
+    }
+
     /// Bytes echoed back by cat after replies were written to the master.
     fn read_master(pane: &Pane) -> Vec<u8> {
         let fd = pane.pty.master_fd();
@@ -1103,7 +1724,9 @@ mod tests {
     fn age_all(pane: &mut Pane) {
         for s in &mut pane.deferred_replies {
             match s {
-                ReplySlot::Ready { earliest, .. } | ReplySlot::Waiting { earliest, .. } => {
+                ReplySlot::Ready { earliest, .. }
+                | ReplySlot::Waiting { earliest, .. }
+                | ReplySlot::WaitingXtwinops { earliest, .. } => {
                     *earliest = std::time::Instant::now() - std::time::Duration::from_secs(1);
                 }
             }
@@ -1220,6 +1843,93 @@ mod tests {
         assert_eq!(env[2], ("TERM_PROGRAM".into(), "tmux".into()));
         assert_eq!(env[3].0, "TERM_PROGRAM_VERSION");
     }
+
+    #[test]
+    fn wrap_tmux_compat_command_prepends_shim_when_enabled() {
+        crate::config::set_tmux_compat(true);
+        let wrapped = super::wrap_tmux_compat_command("terminal-browser open https://x");
+        assert!(
+            wrapped.contains("export PATH=") && wrapped.contains("terminal-browser open https://x"),
+            "{wrapped}"
+        );
+        crate::config::set_tmux_compat(false);
+        assert_eq!(super::wrap_tmux_compat_command("echo hi"), "echo hi");
+    }
+
+    #[test]
+    fn coalesce_keeps_latest_blob_per_image_id() {
+        use crate::graphics::GraphicsEvent;
+        let events = vec![
+            GraphicsEvent::Transmit {
+                image_id: 1,
+                width: 1,
+                height: 1,
+                format: 32,
+                zlib: false,
+                data: vec![1],
+                place_cols: Some(1),
+                place_rows: Some(1),
+                need_placeholders: true,
+            },
+            GraphicsEvent::Transmit {
+                image_id: 1,
+                width: 1,
+                height: 1,
+                format: 32,
+                zlib: false,
+                data: vec![2, 2],
+                place_cols: Some(1),
+                place_rows: Some(1),
+                need_placeholders: true,
+            },
+            GraphicsEvent::Delete { image_id: 9 },
+            GraphicsEvent::Transmit {
+                image_id: 2,
+                width: 1,
+                height: 1,
+                format: 32,
+                zlib: false,
+                data: vec![3],
+                place_cols: None,
+                place_rows: None,
+                need_placeholders: false,
+            },
+        ];
+        let out = super::coalesce_graphics_events(events);
+        assert_eq!(out.len(), 3);
+        match &out[0] {
+            GraphicsEvent::Transmit { image_id, data, .. } => {
+                assert_eq!(*image_id, 1);
+                assert_eq!(data.as_slice(), &[2, 2]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(out[1], GraphicsEvent::Delete { image_id: 9 }));
+        assert!(matches!(
+            &out[2],
+            GraphicsEvent::Transmit { image_id: 2, .. }
+        ));
+    }
+}
+
+/// Prepend our `tmux` shim to PATH inside `$SHELL -ci <command>` so macOS
+/// `path_helper` / interactive rc cannot put Homebrew's real `tmux` first.
+/// Real tmux against an lrmux `$TMUX` socket prints `server exited unexpectedly`.
+fn wrap_tmux_compat_command(command: &str) -> String {
+    if !crate::config::tmux_compat() {
+        return command.to_string();
+    }
+    let Some(bin) = ensure_tmux_shim() else {
+        return command.to_string();
+    };
+    format!(
+        "export PATH='{}:'\"${{PATH:-/usr/bin:/bin}}\"; \
+         hash -r 2>/dev/null; \
+         unalias tmux 2>/dev/null; \
+         unset -f tmux 2>/dev/null; \
+         {command}",
+        bin.display()
+    )
 }
 
 /// Extra env exported to pane children in tmux-compat mode
@@ -1301,6 +2011,36 @@ fn tmux_env_pairs(
             crate::client::tmux_shim::TMUX_VERSION.into(),
         ),
     ]
+}
+
+/// Keep the latest blob `Transmit` per image id; preserve deletes and
+/// placement-only events in relative order.
+fn coalesce_graphics_events(
+    events: Vec<crate::graphics::GraphicsEvent>,
+) -> Vec<crate::graphics::GraphicsEvent> {
+    use crate::graphics::GraphicsEvent;
+    use std::collections::HashSet;
+    let mut seen_blobs = HashSet::new();
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events.into_iter().rev() {
+        match &ev {
+            GraphicsEvent::Transmit { image_id, data, .. } if !data.is_empty() => {
+                if seen_blobs.insert(*image_id) {
+                    out.push(ev);
+                } else {
+                    crate::graphics::timing::record_drop(
+                        "server",
+                        *image_id,
+                        data.len(),
+                        "coalesce",
+                    );
+                }
+            }
+            _ => out.push(ev),
+        }
+    }
+    out.reverse();
+    out
 }
 
 /// Open this pane's byte-trace file (`LRMUX_TRACE`), or None when

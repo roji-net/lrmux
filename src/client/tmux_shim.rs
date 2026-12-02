@@ -68,12 +68,34 @@ pub fn run(args: &[String]) -> i32 {
              usage: tmux [-S socket] command [flags]\n\
              \n\
              Supported: new-window kill-window display-message \\\n\
-             set-window-option\n\
+             set-window-option set / set-option (allow-passthrough no-op)\n\
              show-environment list-sessions list-windows\n\
              \n\
              Other commands return success with empty output.",
             crate::version::VERSION
         );
+        return 0;
+    }
+
+    // terminal-browser / kitten icat call `tmux set -p allow-passthrough on`
+    // (and probe with `show -Ap allow-passthrough`) during prepare. Honor
+    // both so Kitty graphics can use the DCS tmux; wrapper path under
+    // tmux_compat — without a matching `show` reply kitten treats
+    // passthrough as unavailable and bails.
+    if cmd_args.iter().any(|a| a.contains("allow-passthrough"))
+        && matches!(
+            cmd_args[0].as_str(),
+            "set" | "set-option" | "set-window-option" | "show" | "show-options" | "show-option"
+        )
+    {
+        if matches!(
+            cmd_args[0].as_str(),
+            "show" | "show-options" | "show-option"
+        ) {
+            // kitten's tmux_allow_passthrough accepts a line ending in " on"
+            // or " all" (see tools/tui/tmux.go).
+            println!("allow-passthrough on");
+        }
         return 0;
     }
 
@@ -215,7 +237,7 @@ fn shell_quote(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_quote;
+    use super::{run, shell_quote};
 
     #[test]
     fn shell_quote_roundtrip() {
@@ -226,5 +248,13 @@ mod tests {
         assert_eq!(shell_quote("my window"), "'my window'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn allow_passthrough_show_succeeds_without_socket() {
+        // kitten probes with `show -Ap` before `set -p`; must not try to
+        // connect to $TMUX (which may be a fake path under tmux_compat).
+        let code = run(&["show".into(), "-Ap".into(), "allow-passthrough".into()]);
+        assert_eq!(code, 0);
     }
 }
