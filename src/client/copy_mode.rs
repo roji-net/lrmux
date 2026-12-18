@@ -278,13 +278,15 @@ impl CopyMode {
         stdout: &mut super::TraceStdout,
         grid: &Grid,
         view_rows: usize,
+        term_rows: usize,
         term_cols: usize,
         status_text: &str,
     ) -> io::Result<()> {
         let cols = grid.cols().min(term_cols);
 
-        // Clear screen.
-        stdout.write_all(b"\x1b[2J\x1b[H")?;
+        // Clear screen. DECAWM off: last-column writes on the bottom row
+        // must not wrap and scroll the DECSTBM content region.
+        stdout.write_all(b"\x1b[?7l\x1b[2J\x1b[H")?;
 
         // Render each visible row.
         // Track SGR state to avoid emitting it for every cell.
@@ -365,11 +367,14 @@ impl CopyMode {
         // Render status bar with [copy] indicator. Truncate + DECAWM off
         // so a narrow client (Termux) cannot wrap this row and scroll the
         // DECSTBM content region (see render_status_bar).
-        let row = view_rows + 1;
+        let row = crate::term::status_bar_row(term_rows);
         write!(stdout, "\x1b[?7l\x1b[0m\x1b[{};1H\x1b[2K", row)?;
         let copy_status = format!("\x1b[0;44;97m[copy] \x1b[0;1;44;93m{}\x1b[0m", status_text);
         let display = super::truncate_ansi(&copy_status, term_cols);
         stdout.write_all(display.as_bytes())?;
+        if row < term_rows {
+            write!(stdout, "\x1b[{};1H\x1b[2K", term_rows)?;
+        }
         write!(stdout, "\x1b[?7h")?;
 
         // Position the copy mode cursor (after status bar so it stays in place).

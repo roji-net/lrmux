@@ -27,7 +27,7 @@ pub struct Renderer {
     rows: usize,
     cols: usize,
     /// Viewport dimensions (the visible portion of the grid).
-    /// view_rows = min(grid_rows, term_rows - 1)  (minus 1 for status bar)
+    /// view_rows = min(grid_rows, content_rows)  (excludes status + IME margin)
     /// view_cols = min(grid_cols, term_cols)
     view_rows: usize,
     view_cols: usize,
@@ -75,9 +75,17 @@ impl Renderer {
     }
 
     /// Render the grid to the given writer. Emits only changed cells within the viewport.
-    pub fn render<W: Write>(&mut self, writer: &mut W, grid: &mut Grid) -> io::Result<()> {
+    ///
+    /// Returns image ids whose Kitty placeholder cells were rewritten. Rewriting
+    /// those cells detaches the outer-terminal placement until `a=p` is reissued.
+    pub fn render<W: Write>(
+        &mut self,
+        writer: &mut W,
+        grid: &mut Grid,
+    ) -> io::Result<std::collections::BTreeSet<u32>> {
         let mut buf = String::new();
         let mut current_sgr: Option<(Color, Color, Attr)> = None;
+        let mut rewritten_placeholders = std::collections::BTreeSet::new();
 
         // Only scan rows that were modified since the last render.
         let dirty_rows = grid.take_dirty();
@@ -123,11 +131,21 @@ impl Renderer {
                         current_sgr = Some(sgr);
                     }
 
-                    // Write the character.
+                    // Write the character (+ combining marks for Kitty placeholders).
                     if cell.ch == '\0' {
                         buf.push(' ');
                     } else {
-                        buf.push(cell.ch);
+                        for ch in cell.chars() {
+                            if ch != '\0' {
+                                buf.push(ch);
+                            }
+                        }
+                    }
+                    if cell.is_kitty_placeholder()
+                        && let Color::Rgb(r, g, b) = cell.fg
+                    {
+                        rewritten_placeholders
+                            .insert(((r as u32) << 16) | ((g as u32) << 8) | (b as u32));
                     }
                     col += 1;
                 }
@@ -140,9 +158,14 @@ impl Renderer {
         // If we wrote anything, hide the cursor before writing and show it
         // after, to prevent the user from seeing the cursor jump around
         // as cells are written sequentially.
+        //
+        // Also disable DECAWM for the paint: writing the last column of the
+        // bottom viewport row with wrap on scrolls the DECSTBM region up by
+        // one (TB's full-pane placeholders looked "too big" / top bar gone).
+        // Status bar / copy-mode already use ?7l for the same reason.
         let cell_wrote = !buf.is_empty();
         if cell_wrote {
-            buf.insert_str(0, "\x1b[?25l");
+            buf.insert_str(0, "\x1b[?25l\x1b[?7l");
         }
 
         // Handle cursor — only show if within the viewport.
@@ -179,7 +202,7 @@ impl Renderer {
             writer.flush()?;
         }
 
-        Ok(())
+        Ok(rewritten_placeholders)
     }
 
     /// Force a full redraw on next render by invalidating all prev cells.
@@ -241,4 +264,32 @@ pub(crate) fn emit_sgr(buf: &mut String, fg: Color, bg: Color, attrs: Attr) {
     }
 
     buf.push('m');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::Cell;
+
+    #[test]
+    fn paint_disables_decawm_to_avoid_bottom_row_scroll() {
+        let mut grid = Grid::new(3, 4, 100);
+        if let Some(c) = grid.cell_mut(2, 3) {
+            *c = Cell {
+                ch: 'X',
+                ..Cell::blank()
+            };
+        }
+        grid.mark_dirty(2);
+        let mut renderer = Renderer::new(3, 4);
+        renderer.set_viewport(3, 4);
+        let mut out = Vec::new();
+        renderer.render(&mut out, &mut grid).unwrap();
+        let s = String::from_utf8_lossy(&out);
+        assert!(
+            s.contains("\u{1b}[?7l"),
+            "expected DECAWM off during paint: {s:?}"
+        );
+        assert!(s.contains('X'), "expected painted cell: {s:?}");
+    }
 }

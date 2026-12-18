@@ -29,6 +29,15 @@ impl ConnStream {
         }
     }
 
+    /// Raise SO_SNDBUF/SO_RCVBUF for bulk graphics.
+    ///
+    /// macOS AF_UNIX defaults to **8 KiB**; a 15 MiB TB frame then needs
+    /// thousands of poll wakeups (~2 fps). 8 MiB buffers let the kernel hold
+    /// most of a frame so one write/read burst can finish in milliseconds.
+    pub fn boost_buffers(&self) {
+        boost_socket_buffers(self.as_raw_fd());
+    }
+
     pub fn set_read_timeout(&self, dur: Option<std::time::Duration>) -> io::Result<()> {
         match self {
             ConnStream::Unix(s) => s.set_read_timeout(dur),
@@ -151,6 +160,31 @@ pub fn wait_io(fd: RawFd, events: i16, timeout: std::time::Duration) -> io::Resu
     Ok(r > 0 && pfd.revents & events != 0)
 }
 
+/// Target socket buffer for graphics-heavy sessions (macOS often clamps).
+const SOCK_BUF_TARGET: libc::c_int = 8 * 1024 * 1024;
+
+/// Best-effort SO_SNDBUF + SO_RCVBUF bump. Failures are ignored — older
+/// kernels may reject large values; the default path still works, just slower.
+pub fn boost_socket_buffers(fd: RawFd) {
+    let sz = SOCK_BUF_TARGET;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &sz as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&sz) as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &sz as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&sz) as libc::socklen_t,
+        );
+    }
+}
+
 /// Read adapter that bounds a decode by an absolute deadline: polls the fd
 /// before retrying WouldBlock reads, so a silent or stalling peer cannot
 /// hang the caller. Portable replacement for SO_RCVTIMEO — it is unimplemented on some platforms.
@@ -236,11 +270,15 @@ impl ConnListener {
         match self {
             ConnListener::Unix(l) => {
                 let (stream, _) = l.accept()?;
-                Ok(ConnStream::Unix(stream))
+                let conn = ConnStream::Unix(stream);
+                conn.boost_buffers();
+                Ok(conn)
             }
             ConnListener::Tcp(l) => {
                 let (stream, _) = l.accept()?;
-                Ok(ConnStream::Tcp(stream))
+                let conn = ConnStream::Tcp(stream);
+                conn.boost_buffers();
+                Ok(conn)
             }
             ConnListener::Ws(l) => {
                 let (stream, _) = l.accept()?;
@@ -259,6 +297,7 @@ impl ConnListener {
                 }
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                 let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+                boost_socket_buffers(stream.as_raw_fd());
                 let bridge = WsByteBridge::accept(stream)?;
                 Ok(ConnStream::Ws(Box::new(bridge)))
             }

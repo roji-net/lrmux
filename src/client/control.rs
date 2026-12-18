@@ -345,6 +345,15 @@ pub fn run(socket_path: &std::path::Path) -> io::Result<()> {
                         ServerMsg::IdentifyAck { .. } => {
                             // Acknowledged — nothing to do for control mode.
                         }
+                        ServerMsg::Ping => {
+                            // Without this, idle -CC sessions die after
+                            // keepalive_secs + keepalive_timeout_secs
+                            // (`keepalive timeout — disconnecting`).
+                            let msg = proto::encode_client(&ClientMsg::Pong);
+                            server_outbuf.extend(&msg);
+                            flush_stream(&mut stream, &mut server_outbuf);
+                        }
+                        ServerMsg::Pong => {}
                         ServerMsg::TermOscQuery {
                             pane_id,
                             code,
