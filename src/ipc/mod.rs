@@ -6,6 +6,7 @@ pub mod tls;
 pub mod ws;
 
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -95,7 +96,9 @@ pub fn listen(path: &Path) -> io::Result<UnixListener> {
 
 /// Connect to a server at the given socket path.
 pub fn connect(path: &Path) -> io::Result<UnixStream> {
-    UnixStream::connect(path)
+    let stream = UnixStream::connect(path)?;
+    stream::boost_socket_buffers(stream.as_raw_fd());
+    Ok(stream)
 }
 
 /// Connect to a server via TCP (optionally wrapping TLS per network policy).
@@ -186,9 +189,13 @@ fn connect_tcp_inner(
         }
         let host = tls::host_from_addr(addr);
         let tls_stream = tls::wrap_client(stream, &host)?;
-        Ok(ConnStream::TlsClient(Box::new(tls_stream)))
+        let conn = ConnStream::TlsClient(Box::new(tls_stream));
+        conn.boost_buffers();
+        Ok(conn)
     } else {
-        Ok(ConnStream::Tcp(stream))
+        let conn = ConnStream::Tcp(stream);
+        conn.boost_buffers();
+        Ok(conn)
     }
 }
 

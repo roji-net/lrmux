@@ -18,6 +18,10 @@ pub enum CaptureFormat {
     /// Markdown fenced block. Colors aren't expressible in markdown, so
     /// `--format markdown -c` emits HTML instead (same as `--format html -c`).
     Markdown,
+    /// Diagnostic dump of Kitty graphics state (placeholder ids on the
+    /// grid vs ImageStore). For debugging blank icat/TB — not for iTerm
+    /// screen restore.
+    Graphics,
 }
 
 impl CaptureFormat {
@@ -27,8 +31,9 @@ impl CaptureFormat {
             "ansi" | "sgr" => Ok(Self::Ansi),
             "html" => Ok(Self::Html),
             "markdown" | "md" => Ok(Self::Markdown),
+            "graphics" | "gfx" | "kitty" => Ok(Self::Graphics),
             other => Err(format!(
-                "unknown capture format '{other}' (expected ascii|ansi|html|markdown)"
+                "unknown capture format '{other}' (expected ascii|ansi|html|markdown|graphics)"
             )),
         }
     }
@@ -40,6 +45,7 @@ impl CaptureFormat {
             Self::Ansi => 1,
             Self::Html => 2,
             Self::Markdown => 3,
+            Self::Graphics => 4,
         }
     }
 
@@ -48,6 +54,7 @@ impl CaptureFormat {
             1 => Self::Ansi,
             2 => Self::Html,
             3 => Self::Markdown,
+            4 => Self::Graphics,
             _ => Self::Ascii,
         }
     }
@@ -120,7 +127,7 @@ pub struct CaptureHeaderInfo {
 /// the captured terminal, not whoever ran `capture-pane`.
 ///
 /// When `include_headers` is set, a `#`-comment metadata block is prepended
-/// (skipped for HTML, which already has its own document chrome).
+/// (skipped for HTML/graphics, which already have their own chrome/report).
 pub fn render_pane(
     pane: &Pane,
     format: CaptureFormat,
@@ -152,9 +159,10 @@ pub fn render_pane(
                 render_markdown_plain(&rows)
             }
         }
+        CaptureFormat::Graphics => render_graphics_report(pane),
     };
     if include_headers
-        && !matches!(format, CaptureFormat::Html)
+        && !matches!(format, CaptureFormat::Html | CaptureFormat::Graphics)
         && let Some(info) = header
     {
         let mut out = format_capture_header(info, history, rows.len());
@@ -238,6 +246,135 @@ fn epoch_days_to_ymd(days: i64) -> (i64, u32, u32) {
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     let y = if m <= 2 { y + 1 } else { y };
     (y, m, d)
+}
+
+/// Text report: Kitty placeholders on the grid vs blobs in ImageStore.
+///
+/// Use with `lrmux capture-pane --format graphics` (or control-mode
+/// `capture-pane --format graphics`) when diagnosing blank icat/TB cells.
+pub fn render_graphics_report(pane: &Pane) -> String {
+    use crate::grid::Color;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Hit {
+        cells: usize,
+        min_r: usize,
+        max_r: usize,
+        min_c: usize,
+        max_c: usize,
+    }
+
+    let mut hits: BTreeMap<u32, Hit> = BTreeMap::new();
+    for row in 0..pane.grid.rows() {
+        let Some(cells) = pane.grid.row(row) else {
+            continue;
+        };
+        for (col, cell) in cells.iter().enumerate() {
+            if !cell.is_kitty_placeholder() {
+                continue;
+            }
+            let Color::Rgb(r, g, b) = cell.fg else {
+                continue;
+            };
+            let id = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            let h = hits.entry(id).or_insert(Hit {
+                cells: 0,
+                min_r: row,
+                max_r: row,
+                min_c: col,
+                max_c: col,
+            });
+            h.cells += 1;
+            h.min_r = h.min_r.min(row);
+            h.max_r = h.max_r.max(row);
+            h.min_c = h.min_c.min(col);
+            h.max_c = h.max_c.max(col);
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# lrmux graphics capture  pane=%{}  grid={}x{}  store_ids={}  next_outer_id={}\n",
+        pane.id,
+        pane.cols,
+        pane.rows,
+        pane.images.ids_in_order().len(),
+        pane.next_image_id_for_diag(),
+    ));
+    out.push_str(&format!(
+        "# child→outer map: {}\n",
+        pane.child_to_outer_for_diag()
+    ));
+    out.push_str(&format!(
+        "# placeholders on grid: {} distinct id(s)\n",
+        hits.len()
+    ));
+    if hits.is_empty() {
+        out.push_str("(no Kitty placeholders on the visible grid)\n");
+    }
+    for (id, h) in &hits {
+        let bbox = format!(
+            "r{}-{} c{}-{} ({} cells)",
+            h.min_r, h.max_r, h.min_c, h.max_c, h.cells
+        );
+        match pane.images.get(*id) {
+            Some(img) => {
+                let kind = match img.format {
+                    100 => "PNG/JPEG".to_string(),
+                    24 => "RGB".to_string(),
+                    32 => "RGBA".to_string(),
+                    f => format!("f={f}"),
+                };
+                let place = format!(
+                    "{}x{}",
+                    img.place_cols.unwrap_or(0),
+                    img.place_rows.unwrap_or(0)
+                );
+                out.push_str(&format!(
+                    "id={id}  ON_GRID  IN_STORE  {kind}  {}x{}px  place={place}  blob={}  zlib={}  {bbox}\n",
+                    img.width,
+                    img.height,
+                    crate::graphics::timing::fmt_bytes(img.data.len()),
+                    img.zlib,
+                ));
+            }
+            None => {
+                out.push_str(&format!(
+                    "id={id}  ON_GRID  MISSING_FROM_STORE  {bbox}  ← blank placeholder\n"
+                ));
+            }
+        }
+    }
+    // Orphans in the store not referenced by current placeholders.
+    let on_grid: std::collections::HashSet<u32> = hits.keys().copied().collect();
+    let mut orphans = Vec::new();
+    for id in pane.images.ids_in_order() {
+        if !on_grid.contains(id) {
+            orphans.push(*id);
+        }
+    }
+    if !orphans.is_empty() {
+        out.push_str(&format!(
+            "# store orphans (not on grid): {}\n",
+            orphans
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        for id in orphans {
+            if let Some(img) = pane.images.get(id) {
+                out.push_str(&format!(
+                    "id={id}  OFF_GRID  IN_STORE  {}x{}px  blob={}\n",
+                    img.width,
+                    img.height,
+                    crate::graphics::timing::fmt_bytes(img.data.len()),
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn collect_rows(pane: &Pane, history: CaptureHistory) -> Vec<Vec<Cell>> {
@@ -330,6 +467,12 @@ fn trim_row(r: &[Cell], cols: usize) -> Vec<Cell> {
     for c in &mut cells {
         if c.ch == '\0' {
             c.ch = ' ';
+        }
+        // Kitty unicode placeholders are server-grid only. In -CC, images
+        // were painted via OSC 1337 and never bind to these cells — leaving
+        // them in capture-pane shows empty tinted blocks after reattach.
+        if c.is_kitty_placeholder() {
+            *c = Cell::blank();
         }
     }
     cells
@@ -535,6 +678,8 @@ mod tests {
                 fg,
                 bg: Color::Default,
                 attrs: Attr::default(),
+                marks: ['\0', '\0'],
+                mark_len: 0,
             })
             .collect()
     }
@@ -543,6 +688,14 @@ mod tests {
     fn format_parse() {
         assert_eq!(CaptureFormat::parse("html").unwrap(), CaptureFormat::Html);
         assert_eq!(CaptureFormat::parse("MD").unwrap(), CaptureFormat::Markdown);
+        assert_eq!(
+            CaptureFormat::parse("graphics").unwrap(),
+            CaptureFormat::Graphics
+        );
+        assert_eq!(
+            CaptureFormat::parse("gfx").unwrap(),
+            CaptureFormat::Graphics
+        );
         assert!(CaptureFormat::parse("pdf").is_err());
     }
 

@@ -91,8 +91,48 @@ pub fn get_size(fd: std::os::fd::RawFd) -> (u16, u16) {
     (rows, cols)
 }
 
+/// Rows kept free at the bottom of the outer TTY for lrmux chrome.
+///
+/// On terminals ≥3 rows we reserve two:
+/// - status bar on the second-to-last row
+/// - last physical row left empty so macOS dead-key / IME compose
+///   (Option-e → ´) does not shove the status bar up
+///
+/// Pane / PTY / XTWINOPS sizes use only the remaining content rows, so
+/// full-screen apps (terminal-browser) do not lay out taller than the
+/// DECSTBM scroll region.
+pub fn reserved_bottom(term_rows: usize) -> usize {
+    match term_rows {
+        0 | 1 => 0,
+        2 => 1,
+        _ => 2,
+    }
+}
+
+/// Content / DECSTBM rows available to the pane grid.
+pub fn content_rows(term_rows: usize) -> usize {
+    term_rows.saturating_sub(reserved_bottom(term_rows)).max(1)
+}
+
+/// [`content_rows`] for protocol / winsize `u16` paths.
+pub fn content_rows_u16(term_rows: u16) -> u16 {
+    content_rows(term_rows as usize) as u16
+}
+
+/// 1-based outer row for the status bar.
+pub fn status_bar_row(term_rows: usize) -> usize {
+    match reserved_bottom(term_rows) {
+        0 => term_rows.max(1),
+        1 => term_rows,
+        _ => term_rows.saturating_sub(1).max(1),
+    }
+}
+
 /// Write helpers for escape sequences to stdout.
 pub mod escapes;
+
+/// TIOCGWINSZ helpers (character + pixel dimensions).
+pub mod winsize;
 
 /// Parse an OSC 10/11 color reply from a real TTY.
 ///
@@ -175,5 +215,27 @@ mod osc_tests {
     fn parse_hash_st() {
         let d = b"\x1b]10;#cccccc\x1b\\";
         assert_eq!(parse_osc_color_reply(d), Some((10, (0xcc, 0xcc, 0xcc))));
+    }
+}
+
+#[cfg(test)]
+mod chrome_tests {
+    use super::*;
+
+    #[test]
+    fn reserves_status_and_ime_margin() {
+        assert_eq!(reserved_bottom(40), 2);
+        assert_eq!(content_rows(40), 38);
+        assert_eq!(status_bar_row(40), 39);
+        assert_eq!(content_rows_u16(40), 38);
+    }
+
+    #[test]
+    fn tiny_terminals_keep_one_status_row() {
+        assert_eq!(reserved_bottom(2), 1);
+        assert_eq!(content_rows(2), 1);
+        assert_eq!(status_bar_row(2), 2);
+        assert_eq!(reserved_bottom(1), 0);
+        assert_eq!(content_rows(1), 1);
     }
 }

@@ -89,6 +89,42 @@ pub struct BehaviorConfig {
     /// Outer-terminal mouse reporting policy.
     #[serde(default)]
     pub mouse: MouseMode,
+    /// How `-CC` / iTerm paints Kitty raw RGB/RGBA (TB): re-encode to
+    /// JPEG or PNG for OSC 1337, or skip (`off`). Native PNG/JPEG (icat)
+    /// always paint. Default `jpeg`.
+    #[serde(default)]
+    pub cc_raw_images: CcRawImages,
+}
+
+/// Re-encode policy for Kitty raw frames on iTerm control-mode (`-CC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CcRawImages {
+    /// Lossy JPEG (fits the OSC/`%output` budget more easily).
+    #[default]
+    Jpeg,
+    /// Lossless PNG (may downscale harder to stay ≤ ~1.5 MiB).
+    Png,
+    /// Skip raw RGB/RGBA on `-CC` (icat PNG/JPEG still work).
+    Off,
+}
+
+impl<'de> Deserialize<'de> for CcRawImages {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        match s.to_ascii_lowercase().as_str() {
+            "jpeg" | "jpg" | "" => Ok(CcRawImages::Jpeg),
+            "png" => Ok(CcRawImages::Png),
+            "off" | "false" | "0" | "no" | "none" => Ok(CcRawImages::Off),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid cc_raw_images '{other}', expected jpeg|png|off"
+            ))),
+        }
+    }
+}
+
+/// `-CC` raw-image re-encode mode from `[behavior] cc_raw_images`.
+pub fn cc_raw_images() -> CcRawImages {
+    global().behavior.cc_raw_images
 }
 
 /// When to enable mouse reporting on the outer terminal.
@@ -217,6 +253,25 @@ pub struct NetworkConfig {
     /// For remote/HTTPS pages put a reverse proxy in front for WSS (Caddy/nginx).
     #[serde(default)]
     pub ws_listen: String,
+    /// Seconds between application keepalive Ping probes when a connection
+    /// is idle. `0` disables keepalive. Requires negotiated proto ≥
+    /// [`crate::proto::PROTO_KEEPALIVE`].
+    #[serde(default = "default_keepalive_secs")]
+    pub keepalive_secs: u64,
+    /// After sending a Ping, disconnect (server) or enter reconnect
+    /// overlay (client) if no traffic arrives within this many seconds.
+    /// Default is 15 minutes so VPN/DNS flaps and dynamic-IP churn do not
+    /// kill long-lived attaches mid-reconnect.
+    #[serde(default = "default_keepalive_timeout_secs")]
+    pub keepalive_timeout_secs: u64,
+}
+
+fn default_keepalive_secs() -> u64 {
+    60
+}
+
+fn default_keepalive_timeout_secs() -> u64 {
+    15 * 60
 }
 
 fn default_discovery_port() -> u16 {
@@ -280,6 +335,8 @@ impl Default for NetworkConfig {
             tls_cert: String::new(),
             tls_key: String::new(),
             ws_listen: String::new(),
+            keepalive_secs: default_keepalive_secs(),
+            keepalive_timeout_secs: default_keepalive_timeout_secs(),
         }
     }
 }
@@ -587,6 +644,23 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.behavior.tmux_compat);
+    }
+
+    #[test]
+    fn cc_raw_images_defaults_jpeg_and_parses() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.behavior.cc_raw_images, CcRawImages::Jpeg);
+        let behavior = |v: &str| {
+            format!(
+                "[behavior]\ndefault_shell = \"\"\nscrollback_lines = 1000\nconfirm_kill = true\nrenumber_windows = true\nclipboard_cmd = \"\"\ncc_raw_images = \"{v}\"\n"
+            )
+        };
+        let cfg: Config = toml::from_str(&behavior("png")).unwrap();
+        assert_eq!(cfg.behavior.cc_raw_images, CcRawImages::Png);
+        let cfg: Config = toml::from_str(&behavior("off")).unwrap();
+        assert_eq!(cfg.behavior.cc_raw_images, CcRawImages::Off);
+        let cfg: Config = toml::from_str(&behavior("jpg")).unwrap();
+        assert_eq!(cfg.behavior.cc_raw_images, CcRawImages::Jpeg);
     }
 
     #[test]
