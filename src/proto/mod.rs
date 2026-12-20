@@ -27,7 +27,7 @@ use crate::grid::{Attr, Cell, Color};
 pub const PROTO_MIN: u16 = 1;
 /// Newest wire protocol version this build speaks. Bump when the wire
 /// format changes in a way trailing optional fields can't cover.
-pub const PROTO_MAX: u16 = 5;
+pub const PROTO_MAX: u16 = 6;
 /// Version assumed for peers that send no proto fields
 /// (pre-versioning builds).
 pub const PROTO_LEGACY: u16 = 1;
@@ -41,6 +41,9 @@ pub const PROTO_PIXEL_GEO: u16 = 4;
 /// First version with pull/credit graphics (`GraphicsReady` / `GraphicsWant`)
 /// so huge frames (TB RGBA) are paced by the client instead of push+drop.
 pub const PROTO_GRAPHICS_PULL: u16 = 5;
+/// First version that reports the focused pane's Kitty keyboard flags
+/// (`KeyboardFlags`) so the client can enable the same mode on the outer TTY.
+pub const PROTO_KITTY_KEYS: u16 = 6;
 
 thread_local! {
     /// When encoding/decoding grid cells, include combining-mark trailer
@@ -534,6 +537,10 @@ pub enum ServerMsg {
     Ping,
     /// Keepalive reply to a client Ping.
     Pong,
+    /// Focused pane's Kitty keyboard flags (proto ≥ [`PROTO_KITTY_KEYS`]).
+    /// The client applies `CSI = flags u` on the outer terminal so chords
+    /// with no legacy byte (Ctrl-., Ctrl-], …) reach the pane.
+    KeyboardFlags { flags: u16 },
 }
 
 /// A synthetic input event carried by `ClientMsg::SendEvent`.
@@ -626,6 +633,7 @@ const S_PONG: u8 = 0x24;
 const S_GRAPHICS_TRANSMIT: u8 = 0x25;
 const S_GRAPHICS_DELETE: u8 = 0x26;
 const S_GRAPHICS_READY: u8 = 0x27;
+const S_KEYBOARD_FLAGS: u8 = 0x28;
 
 // ── Encode ──────────────────────────────────────────────────────────
 
@@ -1322,6 +1330,10 @@ pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
         }
         ServerMsg::Pong => {
             payload.push(S_PONG);
+        }
+        ServerMsg::KeyboardFlags { flags } => {
+            payload.push(S_KEYBOARD_FLAGS);
+            payload.extend_from_slice(&flags.to_le_bytes());
         }
     }
     frame(payload)
@@ -2303,6 +2315,10 @@ pub fn decode_server<R: Read + ?Sized>(reader: &mut R) -> io::Result<ServerMsg> 
         }
         S_PING => Ok(ServerMsg::Ping),
         S_PONG => Ok(ServerMsg::Pong),
+        S_KEYBOARD_FLAGS => {
+            let flags = read_u16(&mut r)?;
+            Ok(ServerMsg::KeyboardFlags { flags })
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown server msg type: {tag}"),
@@ -3100,6 +3116,7 @@ mod tests {
         assert!(PROTO_MAX >= PROTO_KEEPALIVE);
         assert!(PROTO_MAX >= PROTO_PIXEL_GEO);
         assert!(PROTO_MAX >= PROTO_GRAPHICS_PULL);
+        assert!(PROTO_MAX >= PROTO_KITTY_KEYS);
     }
 
     #[test]

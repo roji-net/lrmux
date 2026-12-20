@@ -304,12 +304,30 @@ impl Perform for VtHandler<'_> {
             'u' if intermediates.is_empty() => {
                 self.grid.restore_cursor();
             }
-            // kitty keyboard flags query — answer 0 (no progressive
-            // enhancements) so the child falls back to legacy keys.
+            // Kitty keyboard protocol. The final byte is shared with
+            // cursor-restore (`CSI u`), so only the private marker
+            // (`?` `=` `>` `<`) selects these. Cursor agent enables
+            // disambiguate with `CSI > 1 u` and then expects Ctrl-. /
+            // Ctrl-] as `CSI u` rather than a legacy C0 byte.
             'u' if intermediates == b"?" => {
+                let flags = self.grid.kitty_kbd;
                 self.result
                     .replies
-                    .push(PendingReply::Bytes(b"\x1b[?0u".to_vec()));
+                    .push(PendingReply::Bytes(format!("\x1b[?{flags}u").into_bytes()));
+            }
+            'u' if intermediates == b"=" => {
+                // CSI = flags ; mode u. mode defaults to 1 (replace).
+                let flags = param(0, 0);
+                let mode = param(1, 1);
+                self.grid.kitty_kbd_set(flags, mode);
+            }
+            'u' if intermediates == b">" => {
+                // CSI > flags u — push, then select flags (omitted → 0).
+                self.grid.kitty_kbd_push(param(0, 0));
+            }
+            'u' if intermediates == b"<" => {
+                // CSI < n u — pop n (omitted → 1).
+                self.grid.kitty_kbd_pop(param(0, 1));
             }
 
             // Repeat preceding character (REP)
@@ -528,7 +546,8 @@ mod tests {
             (3, 7),
             "\x1b[?u must not move the cursor"
         );
-        // The query gets an answer: 0 = no progressive enhancements.
+        // Fresh grid: current flags are 0, and the query is answered
+        // (a missing answer is how apps detect "protocol unsupported").
         assert!(
             r.replies
                 .iter()
@@ -537,13 +556,40 @@ mod tests {
             r.replies
         );
 
-        // Push/pop forms (\x1b[>1u / \x1b[<u) are ignored, not cursor ops.
+        // Push/pop (\x1b[>1u / \x1b[<u) change keyboard flags, not the cursor.
         parse_bytes(&mut parser, &mut grid, b"\x1b[>1u\x1b[<u");
         assert_eq!((grid.cursor_row, grid.cursor_col), (3, 7));
 
         // Plain \x1b[u still restores.
         parse_bytes(&mut parser, &mut grid, b"\x1b[u");
         assert_eq!((grid.cursor_row, grid.cursor_col), (8, 5));
+    }
+
+    #[test]
+    fn kitty_keyboard_push_set_pop_tracks_flags() {
+        let mut grid = Grid::new(4, 20, 10);
+        let mut parser = vte::Parser::new();
+        // Cursor agent's startup sequence: push disambiguate.
+        let r = parse_bytes(&mut parser, &mut grid, b"\x1b[>1u");
+        assert_eq!(grid.kitty_kbd, 1);
+        assert!(r.replies.is_empty(), "push is not a query");
+        let r = parse_bytes(&mut parser, &mut grid, b"\x1b[?u");
+        assert!(
+            matches!(&r.replies[0], PendingReply::Bytes(b) if b == b"\x1b[?1u"),
+            "{:?}",
+            r.replies
+        );
+        // mode 2 sets bits, mode 3 clears them.
+        parse_bytes(&mut parser, &mut grid, b"\x1b[=4;2u");
+        assert_eq!(grid.kitty_kbd, 1 | 4);
+        parse_bytes(&mut parser, &mut grid, b"\x1b[=1;3u");
+        assert_eq!(grid.kitty_kbd, 4);
+        // Pop back to the value saved by `CSI > 1 u` (0), then a further
+        // pop with an empty stack stays at legacy.
+        parse_bytes(&mut parser, &mut grid, b"\x1b[<u");
+        assert_eq!(grid.kitty_kbd, 0);
+        parse_bytes(&mut parser, &mut grid, b"\x1b[<u");
+        assert_eq!(grid.kitty_kbd, 0);
     }
 
     #[test]

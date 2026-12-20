@@ -171,11 +171,22 @@ fn str_seq_end(data: &[u8]) -> Option<usize> {
 /// whether it is a terminal reply. Returns (end, is_reply).
 fn csi_end(data: &[u8]) -> Option<(usize, bool)> {
     let mut i = 2; // skip ESC [
+    let mut private = false;
     while i < data.len() {
         let b = data[i];
         match b {
-            0x20..=0x3f => i += 1, // params + intermediates
-            0x40..=0x7e => return Some((i + 1, CSI_REPLY_FINALS.contains(&b))),
+            0x20..=0x3f => {
+                // `?` is the private marker. `CSI ? … u` is the Kitty
+                // keyboard flags report, not a key (`CSI 97;5u`).
+                if b == b'?' {
+                    private = true;
+                }
+                i += 1;
+            }
+            0x40..=0x7e => {
+                let is_reply = CSI_REPLY_FINALS.contains(&b) || (private && b == b'u');
+                return Some((i + 1, is_reply));
+            }
             _ => return Some((i, false)), // malformed — pass through
         }
     }
@@ -206,6 +217,17 @@ mod tests {
     }
 
     #[test]
+    fn kitty_keys_pass_and_flags_reply_is_consumed() {
+        let mut f = InputFilter::new();
+        // Ctrl-. and Ctrl-] as CSI u must reach the pane.
+        assert_eq!(
+            feed(&mut f, b"\x1b[46;5u\x1b[93;5u"),
+            "\x1b[46;5u\x1b[93;5u"
+        );
+        // The flags report (`CSI ? 0 u`) is a terminal reply, not a key.
+        assert_eq!(feed(&mut f, b"x\x1b[?1uy"), "xy");
+    }
+
     fn bracketed_paste_markers_pass_through() {
         let mut f = InputFilter::new();
         assert_eq!(

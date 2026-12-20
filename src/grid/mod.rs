@@ -55,6 +55,11 @@ pub struct Grid {
     /// Alternate scroll (DECSET 1007): in the alternate screen a wheel
     /// event is turned into arrow keys by the terminal.
     pub mouse_altscroll: bool,
+    /// Kitty keyboard progressive-enhancement flags currently in effect
+    /// (`CSI = flags u` / `CSI > flags u`). 0 = legacy keys.
+    pub kitty_kbd: u16,
+    /// Saved flag values from `CSI > flags u` (push). Capped.
+    kitty_kbd_stack: Vec<u16>,
     /// Rows modified since the last render. The renderer uses this to
     /// skip unchanged rows instead of scanning the entire grid.
     dirty: Vec<bool>,
@@ -103,6 +108,8 @@ impl Grid {
             mouse_fmt: 0,
             mouse_pixels: false,
             mouse_altscroll: false,
+            kitty_kbd: 0,
+            kitty_kbd_stack: Vec::new(),
             dirty: vec![true; rows],
         };
         grid.scroll_bottom = rows;
@@ -143,6 +150,41 @@ impl Grid {
         self.mouse_altscroll = f & 0x20 != 0;
         self.app_cursor_keys = f & 0x40 != 0;
         self.mouse_pixels = f & 0x80 != 0;
+    }
+
+    const KITTY_KBD_STACK_MAX: usize = 16;
+
+    /// `CSI = flags ; mode u`. mode 1 replaces, 2 sets bits, 3 clears bits.
+    pub fn kitty_kbd_set(&mut self, flags: u16, mode: u16) {
+        self.kitty_kbd = match mode {
+            2 => self.kitty_kbd | flags,
+            3 => self.kitty_kbd & !flags,
+            _ => flags,
+        };
+    }
+
+    /// `CSI > flags u` — push the current flags, then select `flags`.
+    pub fn kitty_kbd_push(&mut self, flags: u16) {
+        if self.kitty_kbd_stack.len() == Self::KITTY_KBD_STACK_MAX {
+            self.kitty_kbd_stack.remove(0);
+        }
+        self.kitty_kbd_stack.push(self.kitty_kbd);
+        self.kitty_kbd = flags;
+    }
+
+    /// `CSI < n u` — pop `n` entries (0 means 1). Popping past the bottom
+    /// resets the flags to legacy.
+    pub fn kitty_kbd_pop(&mut self, n: u16) {
+        let n = if n == 0 { 1 } else { n as usize };
+        for _ in 0..n {
+            match self.kitty_kbd_stack.pop() {
+                Some(prev) => self.kitty_kbd = prev,
+                None => {
+                    self.kitty_kbd = 0;
+                    break;
+                }
+            }
+        }
     }
 
     pub fn rows(&self) -> usize {

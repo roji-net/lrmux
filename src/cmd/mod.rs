@@ -1266,8 +1266,13 @@ fn encode_tmux_key(name: &str) -> Option<Vec<u8>> {
     }
 
     // Plain C-x → C0 control (keeps Ctrl-D / Ctrl-C working as raw bytes).
+    // Punctuation with no C0 form (Ctrl-., Ctrl-;, Ctrl-/, …) is Kitty
+    // `CSI u` — a literal `C-.` string is what the pane used to receive.
     if mods.ctrl && !mods.meta && !mods.shift {
-        return encode_ctrl_ascii(b).map(|c| vec![c]);
+        if let Some(c) = encode_ctrl_ascii(b) {
+            return Some(vec![c]);
+        }
+        return Some(crate::keys::kitty::encode_csi_u(u32::from(b), mods.param()));
     }
     // M-x → ESC + x; C-M-x → ESC + C0.
     if mods.meta && !mods.shift {
@@ -1434,6 +1439,14 @@ mod tests {
         assert_eq!(parse_tmux_keys(&p("S-Left")), b"\x1b[1;2D".to_vec());
         assert_eq!(parse_tmux_keys(&p("C-Right")), b"\x1b[1;5C".to_vec());
         assert_eq!(parse_tmux_keys(&p("C-S-J")), b"\x1b[27;6;74~".to_vec());
+        // No legacy byte — Kitty CSI u, which cursor-agent actually binds.
+        assert_eq!(parse_tmux_keys(&p("C-.")), b"\x1b[46;5u".to_vec());
+        assert_eq!(parse_tmux_keys(&p("C-,")), b"\x1b[44;5u".to_vec());
+        assert_eq!(parse_tmux_keys(&p("C-/")), b"\x1b[47;5u".to_vec());
+        assert_eq!(parse_tmux_keys(&p("C-;")), b"\x1b[59;5u".to_vec());
+        // Ctrl-] still has a C0 byte; the server promotes it to CSI u only
+        // once the pane has enabled disambiguate.
+        assert_eq!(parse_tmux_keys(&p("C-]")), vec![0x1d]);
         // Still-unknown names stay literal.
         assert_eq!(parse_tmux_keys(&p("C-NotAKey")), b"C-NotAKey".to_vec());
     }

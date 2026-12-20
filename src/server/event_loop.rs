@@ -91,6 +91,10 @@ struct ClientConn {
     gfx_pending: Option<(u32, u32, u64)>,
     /// Last successful `-CC` OSC 1337 paint (rate-limits TB re-encodes).
     cc_gfx_last_emit: Option<std::time::Instant>,
+    /// Last Kitty keyboard flags sent to this client (`KeyboardFlags`).
+    /// `u16::MAX` so the first sync always emits, including flags=0 after
+    /// a pane that had disambiguate on.
+    kitty_sent: u16,
 }
 
 /// Pull-mode graphics credit. Stay at 1: Want fires after the client TTY
@@ -149,6 +153,9 @@ impl ClientConn {
             gfx_in_flight: 0,
             gfx_pending: None,
             cc_gfx_last_emit: None,
+            // MAX so the first snapshot always publishes the real flags,
+            // including 0 (legacy). A later change to 0 must still be sent.
+            kitty_sent: u16::MAX,
         }
     }
 
@@ -819,6 +826,9 @@ pub fn run(
         // pty_map indices would become stale for subsequent PTYs.
         let mut pty_exits: Vec<(usize, usize, usize, i32)> = Vec::new();
         let mut pty_activity: Vec<(usize, usize)> = Vec::new();
+        // Panes whose Kitty keyboard flags changed this tick. Synced to
+        // viewers after the PTY borrow ends.
+        let mut kitty_dirty: Vec<(usize, usize)> = Vec::new();
         // Defer GraphicsTransmit until after client input in this tick so
         // Prefix / keys are not stuck behind encoding a 17 MiB TB frame.
         let mut pending_gfx: Vec<(
@@ -875,6 +885,7 @@ pub fn run(
                     })
                     .and_then(|c| c.pixel_geo);
                 let mouse_before = pane.grid.mouse_flags();
+                let kitty_before = pane.grid.kitty_kbd;
                 match pane.process_pty_output(palette_fallback, pixel_geo) {
                     Ok((true, raw, osc_queries)) => {
                         let pane_id = pane.id;
@@ -938,6 +949,24 @@ pub fn run(
                 // refresh status bars.
                 if pane.grid.mouse_flags() != mouse_before {
                     need_status_bar_all = true;
+                }
+                if pane.grid.kitty_kbd != kitty_before {
+                    kitty_dirty.push((si, wi));
+                }
+            }
+        }
+
+        for &(si, wi) in &kitty_dirty {
+            if si >= sessions.len() || wi >= sessions[si].windows.len() {
+                continue;
+            }
+            for client in clients.iter_mut() {
+                if client.attach
+                    && !client.is_control
+                    && client.session_idx == si
+                    && client.active_window == wi
+                {
+                    sync_kitty_flags(client, &sessions);
                 }
             }
         }
@@ -3343,6 +3372,40 @@ fn send_status_bar_to_client(client: &mut ClientConn, sessions: &[Session]) {
 }
 
 /// Send window layout + per-pane grid snapshots (+ scrollback) to a client.
+/// Publish the focused pane's Kitty keyboard flags when they differ from
+/// the last value this client was told. Interactive clients only — control
+/// mode delivers keys by name, and the server rewrites those at write time.
+fn sync_kitty_flags(client: &mut ClientConn, sessions: &[Session]) {
+    if client.is_control || !client.attach || client.proto < proto::PROTO_KITTY_KEYS {
+        return;
+    }
+    let flags = focused_kitty_flags(sessions, client);
+    if flags == client.kitty_sent {
+        return;
+    }
+    let msg = proto::encode_server(&ServerMsg::KeyboardFlags { flags });
+    if client_send(client, &msg) {
+        client.kitty_sent = flags;
+    }
+}
+
+fn focused_kitty_flags(sessions: &[Session], client: &ClientConn) -> u16 {
+    let si = client.session_idx;
+    let wi = client.active_window;
+    if si >= sessions.len() || wi >= sessions[si].windows.len() {
+        return 0;
+    }
+    sessions[si].windows[wi].pane().grid.kitty_kbd
+}
+
+/// Cursor-key rewrite plus, when the pane enabled Kitty disambiguate,
+/// promotion of C0 chords to `CSI u` (Ctrl-] → `CSI 93;5u`).
+fn deliver_keys(pane: &mut Pane, keys: &[u8]) -> io::Result<()> {
+    let recoded = crate::keys::kitty::recode_ctrl(keys, pane.grid.kitty_kbd);
+    let translated = translate_cursor_keys(&recoded, pane.grid.app_cursor_keys);
+    pane.write_input(&translated)
+}
+
 fn send_snapshot_to_client(client: &mut ClientConn, sessions: &[Session]) -> io::Result<()> {
     let si = client.session_idx;
     let aw = client.active_window;
@@ -3482,6 +3545,7 @@ fn send_snapshot_to_client(client: &mut ClientConn, sessions: &[Session]) -> io:
             ));
         }
     }
+    sync_kitty_flags(client, sessions);
     Ok(())
 }
 
@@ -4319,9 +4383,8 @@ fn handle_send_keys(
         Err(e) => return (false, e),
     };
     let sess = &mut sessions[si];
-    let translated = translate_cursor_keys(keys, sess.windows[wi].pane().grid.app_cursor_keys);
-    let n = translated.len();
-    match sess.windows[wi].pane_mut().write_input(&translated) {
+    let n = keys.len();
+    match deliver_keys(sess.windows[wi].pane_mut(), keys) {
         Ok(()) => (
             true,
             format!("wrote {n} bytes to session '{}' window {wi}", sess.name),
@@ -7082,9 +7145,7 @@ fn handle_control_command(
             if let Some((si, wi, pi)) = group_loc {
                 let window = &mut sessions[si].windows[wi];
                 if pi < window.panes.len() && !window.panes[pi].exited && !coalesced.is_empty() {
-                    let translated =
-                        translate_cursor_keys(&coalesced, window.panes[pi].grid.app_cursor_keys);
-                    let _ = window.panes[pi].write_input(&translated);
+                    let _ = deliver_keys(&mut window.panes[pi], &coalesced);
                 }
             }
             for _ in 0..n_respond {
@@ -7707,9 +7768,7 @@ fn handle_single_control_command(
             };
             let window = &mut sessions[si].windows[wi];
             if pi < window.panes.len() && !window.panes[pi].exited {
-                let translated =
-                    translate_cursor_keys(&keys, window.panes[pi].grid.app_cursor_keys);
-                let _ = window.panes[pi].write_input(&translated);
+                let _ = deliver_keys(&mut window.panes[pi], &keys);
             }
             respond(client, &[]);
         }
