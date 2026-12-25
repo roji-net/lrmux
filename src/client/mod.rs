@@ -55,6 +55,10 @@ enum PrefixState {
     Esc,
     /// Prefix then Esc `[`; waiting for final (A/B/C/D/Z).
     Csi,
+    /// Collecting an ESC sequence. Used when the focused pane has Kitty
+    /// disambiguate on, so Ctrl-A arrives as `CSI 97;5u` rather than 0x01.
+    /// `command` is set when the prefix was already pressed.
+    Seq { buf: Vec<u8>, command: bool },
 }
 
 /// State of the confirmation dialog (for destructive actions).
@@ -444,6 +448,9 @@ pub fn run(
     let stdin_fd = io::stdin().as_raw_fd();
     let mut server_buf: Vec<u8> = Vec::new();
     let mut prefix_state = PrefixState::Normal;
+    // Kitty keyboard flags of the focused pane (0 = legacy). The outer
+    // terminal is switched to match so Ctrl-. / Ctrl-] arrive as CSI u.
+    let mut kitty_flags: u16 = 0;
     let mut confirm_state = ConfirmState::None;
     // Copy/scrollback mode state (None when inactive).
     let mut copy_mode: Option<copy_mode::CopyMode> = None;
@@ -1220,6 +1227,7 @@ pub fn run(
                         current_window_count,
                         session_count,
                         last_window,
+                        kitty_flags,
                     )?;
                     if show_pane_numbers {
                         show_pane_numbers_overlay(&grid, &mut stream)?;
@@ -1749,6 +1757,19 @@ pub fn run(
                             exit_reason = Some("session ended (last pane exited)".to_string());
                             ended = true;
                             break;
+                        }
+                        ServerMsg::KeyboardFlags { flags } => {
+                            if kitty_flags != flags {
+                                kitty_flags = flags;
+                                // A half-parsed CSI from the previous mode
+                                // is not a key in the new one.
+                                if matches!(prefix_state, PrefixState::Seq { .. }) {
+                                    prefix_state = PrefixState::Normal;
+                                }
+                                let mut stdout = client_stdout();
+                                write!(stdout, "\x1b[={flags}u")?;
+                                stdout.flush()?;
+                            }
                         }
                         ServerMsg::IdentifyAck { .. } => {}
                         ServerMsg::SessionList {
@@ -2707,6 +2728,134 @@ fn server_log_path(socket_path: &std::path::Path) -> String {
     }
 }
 
+/// Arrow / Shift-Tab after the prefix. Returns true when `final_byte` was one.
+fn prefix_focus(stream: &mut ipc::ConnStream, final_byte: u8) -> io::Result<bool> {
+    match final_byte {
+        b'A' => send_cmd(stream, &ClientMsg::FocusDir { dir: 0 })?,
+        b'B' => send_cmd(stream, &ClientMsg::FocusDir { dir: 1 })?,
+        b'C' => send_cmd(stream, &ClientMsg::FocusDir { dir: 3 })?,
+        b'D' => send_cmd(stream, &ClientMsg::FocusDir { dir: 2 })?,
+        b'Z' => send_cmd(stream, &ClientMsg::FocusPrev)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefix_command(
+    byte: u8,
+    stream: &mut ipc::ConnStream,
+    window_count: usize,
+    session_count: usize,
+    last_window: Option<u8>,
+    passthrough: &mut Vec<u8>,
+    detach: &mut bool,
+    to_selector: &mut bool,
+    confirm: &mut Option<ConfirmState>,
+    enter_copy_mode: &mut bool,
+    paste: &mut bool,
+    flash: &mut Option<String>,
+    show_help: &mut bool,
+    request_session_chooser: &mut bool,
+    toggle_mouse: &mut bool,
+    show_pane_numbers: &mut bool,
+) -> io::Result<()> {
+    match byte {
+        // Double prefix → toggle to last focused window.
+        PREFIX => {
+            if let Some(idx) = last_window {
+                send_cmd(stream, &ClientMsg::SelectWindow { index: idx })?;
+            } else {
+                passthrough.push(PREFIX);
+            }
+        }
+        b'a' => passthrough.push(PREFIX),
+        b'c' => send_cmd(stream, &ClientMsg::NewWindow)?,
+        b'n' | b' ' | 0x00 | 0x0e => {
+            if window_count <= 1 {
+                *flash = Some("No next window".to_string());
+            } else {
+                send_cmd(stream, &ClientMsg::NextWindow)?;
+            }
+        }
+        b'p' | 0x10 => {
+            if window_count <= 1 {
+                *flash = Some("No previous window".to_string());
+            } else {
+                send_cmd(stream, &ClientMsg::PrevWindow)?;
+            }
+        }
+        b'd' | 0x04 => *detach = true,
+        b'/' => {
+            *detach = true;
+            *to_selector = true;
+        }
+        b'x' | b'k' => *confirm = Some(ConfirmState::KillPane),
+        b'K' => {
+            *confirm = Some(ConfirmState::KillSession {
+                input: String::new(),
+                target: String::new(),
+                window_count: 0,
+            });
+        }
+        b'$' => {
+            *confirm = Some(ConfirmState::RenameSession {
+                input: String::new(),
+            })
+        }
+        b'C' => send_cmd(
+            stream,
+            &ClientMsg::NewSession {
+                name: None,
+                cwd: None,
+                command: None,
+            },
+        )?,
+        b'N' => {
+            if session_count <= 1 {
+                *flash = Some("No next session".to_string());
+            } else {
+                send_cmd(stream, &ClientMsg::NextSession)?;
+            }
+        }
+        b'P' => {
+            if session_count <= 1 {
+                *flash = Some("No previous session".to_string());
+            } else {
+                send_cmd(stream, &ClientMsg::PrevSession)?;
+            }
+        }
+        b'S' => {
+            send_cmd(stream, &ClientMsg::ListSessions)?;
+            *request_session_chooser = true;
+        }
+        b'F' => {
+            let (r, c) = terminal::get_size();
+            send_cmd(stream, &ClientMsg::Resize { rows: r, cols: c })?;
+        }
+        b'-' => send_cmd(stream, &ClientMsg::SplitPane { dir: 0 })?,
+        b'|' => send_cmd(stream, &ClientMsg::SplitPane { dir: 1 })?,
+        b'\t' | b'o' => send_cmd(stream, &ClientMsg::FocusNext)?,
+        b';' => send_cmd(stream, &ClientMsg::FocusPrev)?,
+        b'z' => send_cmd(stream, &ClientMsg::ToggleZoom)?,
+        b'l' => send_cmd(stream, &ClientMsg::NextLayout)?,
+        b'q' => *show_pane_numbers = true,
+        b'm' => *toggle_mouse = true,
+        b'[' => *enter_copy_mode = true,
+        b']' => *paste = true,
+        b'\\' => send_cmd(stream, &ClientMsg::GetLog)?,
+        b'r' => {
+            send_cmd(stream, &ClientMsg::Refresh)?;
+            *flash = Some("refreshing...".to_string());
+        }
+        b',' => *confirm = Some(ConfirmState::NetworkSetupMenu),
+        b'?' => *show_help = true,
+        b'0'..=b'9' => send_cmd(stream, &ClientMsg::SelectWindow { index: byte - b'0' })?,
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Process input bytes through the prefix-key state machine.
 /// Returns (passthrough, detach, to_selector, confirm, remaining,
 /// enter_copy_mode, paste, flash, show_help, request_session_chooser,
@@ -2721,6 +2870,7 @@ fn process_prefix(
     window_count: usize,
     session_count: usize,
     last_window: Option<u8>,
+    kitty_flags: u16,
 ) -> io::Result<(
     Vec<u8>,
     bool,
@@ -2746,6 +2896,7 @@ fn process_prefix(
     let mut request_session_chooser = false;
     let mut toggle_mouse = false;
     let mut show_pane_numbers = false;
+    let kitty = crate::keys::kitty::reports_modified_as_csi(kitty_flags);
 
     for (i, &byte) in input.iter().enumerate() {
         if confirm.is_some() {
@@ -2765,10 +2916,15 @@ fn process_prefix(
                 show_pane_numbers,
             ));
         }
-        match state {
+        match std::mem::replace(state, PrefixState::Normal) {
             PrefixState::Normal => {
                 if byte == PREFIX {
                     *state = PrefixState::Command;
+                } else if kitty && byte == 0x1b {
+                    *state = PrefixState::Seq {
+                        buf: vec![0x1b],
+                        command: false,
+                    };
                 } else {
                     passthrough.push(byte);
                 }
@@ -2796,173 +2952,89 @@ fn process_prefix(
             }
             PrefixState::Command => {
                 if byte == 0x1b {
-                    // Start CSI / cancel sequence (arrows arrive as Esc [ A…).
-                    *state = PrefixState::Esc;
-                } else {
-                    match byte {
-                        // Double prefix → toggle to last focused window.
-                        PREFIX => {
-                            if let Some(idx) = last_window {
-                                send_cmd(stream, &ClientMsg::SelectWindow { index: idx })?;
-                            } else {
-                                // No last window — send literal prefix to child.
-                                passthrough.push(PREFIX);
-                            }
-                        }
-                        // 'a' → send literal Ctrl-A to the child (screen/byobu).
-                        b'a' => {
-                            passthrough.push(PREFIX);
-                        }
-                        // 'c' → new window.
-                        b'c' => {
-                            send_cmd(stream, &ClientMsg::NewWindow)?;
-                        }
-                        // 'n', Space, or Ctrl-Space → next window.
-                        b'n' | b' ' | 0x00 | 0x0e => {
-                            if window_count <= 1 {
-                                flash = Some("No next window".to_string());
-                            } else {
-                                send_cmd(stream, &ClientMsg::NextWindow)?;
-                            }
-                        }
-                        // 'p' or Ctrl-P → previous window.
-                        b'p' | 0x10 => {
-                            if window_count <= 1 {
-                                flash = Some("No previous window".to_string());
-                            } else {
-                                send_cmd(stream, &ClientMsg::PrevWindow)?;
-                            }
-                        }
-                        // 'd' or Ctrl-D → detach (handled by caller after passthrough is sent).
-                        b'd' | 0x04 => {
-                            detach = true;
-                        }
-                        // '/' → detach and return to the session/server selector.
-                        b'/' => {
-                            detach = true;
-                            to_selector = true;
-                        }
-                        // 'x' / 'k' → kill pane (y/n confirmation, tmux-style).
-                        b'x' | b'k' => {
-                            confirm = Some(ConfirmState::KillPane);
-                        }
-                        // 'K' → kill current session (type name to confirm).
-                        b'K' => {
-                            confirm = Some(ConfirmState::KillSession {
-                                input: String::new(),
-                                target: String::new(),
-                                window_count: 0,
-                            });
-                        }
-                        // '$' → rename current session (editable name prompt).
-                        b'$' => {
-                            confirm = Some(ConfirmState::RenameSession {
-                                input: String::new(),
-                            });
-                        }
-                        // 'C' → new session (uppercase, like lowercase 'c' for new window).
-                        b'C' => {
-                            send_cmd(
-                                stream,
-                                &ClientMsg::NewSession {
-                                    name: None,
-                                    cwd: None,
-                                    command: None,
-                                },
-                            )?;
-                        }
-                        // 'N' → next session.
-                        b'N' => {
-                            if session_count <= 1 {
-                                flash = Some("No next session".to_string());
-                            } else {
-                                send_cmd(stream, &ClientMsg::NextSession)?;
-                            }
-                        }
-                        // 'P' → previous session.
-                        b'P' => {
-                            if session_count <= 1 {
-                                flash = Some("No previous session".to_string());
-                            } else {
-                                send_cmd(stream, &ClientMsg::PrevSession)?;
-                            }
-                        }
-                        // 'S' → session chooser (list sessions, pick one).
-                        b'S' => {
-                            send_cmd(stream, &ClientMsg::ListSessions)?;
-                            request_session_chooser = true;
-                        }
-                        // 'F' → explicit canonical resize (resize panes to current terminal size).
-                        b'F' => {
-                            let (r, c) = terminal::get_size();
-                            send_cmd(stream, &ClientMsg::Resize { rows: r, cols: c })?;
-                        }
-                        // '-' → split with horizontal divider (panes top/bottom).
-                        b'-' => {
-                            send_cmd(stream, &ClientMsg::SplitPane { dir: 0 })?;
-                        }
-                        // '|' → split with vertical divider (panes left/right).
-                        b'|' => {
-                            send_cmd(stream, &ClientMsg::SplitPane { dir: 1 })?;
-                        }
-                        // Tab / 'o' → focus next pane.
-                        b'\t' | b'o' => {
-                            send_cmd(stream, &ClientMsg::FocusNext)?;
-                        }
-                        // ';' → focus previous pane.
-                        b';' => {
-                            send_cmd(stream, &ClientMsg::FocusPrev)?;
-                        }
-                        // 'z' → zoom / unzoom active pane.
-                        b'z' => {
-                            send_cmd(stream, &ClientMsg::ToggleZoom)?;
-                        }
-                        // 'l' → cycle layout (Space is next-window here).
-                        b'l' => {
-                            send_cmd(stream, &ClientMsg::NextLayout)?;
-                        }
-                        // 'q' → show pane numbers (display-panes); handled by caller.
-                        b'q' => {
-                            show_pane_numbers = true;
-                        }
-                        // 'm' → cycle the mouse-reporting override
-                        // (auto → forced on → forced off → auto).
-                        b'm' => {
-                            toggle_mouse = true;
-                        }
-                        // '[' → enter copy/scrollback mode.
-                        b'[' => {
-                            enter_copy_mode = true;
-                        }
-                        // ']' → paste from internal paste buffer.
-                        b']' => {
-                            paste = true;
-                        }
-                        // '\' → show server ring log overlay.
-                        b'\\' => {
-                            send_cmd(stream, &ClientMsg::GetLog)?;
-                        }
-                        // 'r' → refresh the screen with a fresh snapshot from the server.
-                        b'r' => {
-                            send_cmd(stream, &ClientMsg::Refresh)?;
-                            flash = Some("refreshing...".to_string());
-                        }
-                        // ',' → network / PSK setup (scaffolding; fullscreen editor later).
-                        b',' => {
-                            confirm = Some(ConfirmState::NetworkSetupMenu);
-                        }
-                        // '?' → show keybindings help overlay.
-                        b'?' => {
-                            show_help = true;
-                        }
-                        // '0'–'9' → select window by index.
-                        b'0'..=b'9' => {
-                            send_cmd(stream, &ClientMsg::SelectWindow { index: byte - b'0' })?;
-                        }
-                        // Unknown command → discarded.
-                        _ => {}
+                    // Arrows arrive as Esc [ A…. With Kitty disambiguate the
+                    // same keys (and Ctrl-chords) are a full CSI, so collect it.
+                    if kitty {
+                        *state = PrefixState::Seq {
+                            buf: vec![0x1b],
+                            command: true,
+                        };
+                    } else {
+                        *state = PrefixState::Esc;
                     }
-                    *state = PrefixState::Normal;
+                } else {
+                    prefix_command(
+                        byte,
+                        stream,
+                        window_count,
+                        session_count,
+                        last_window,
+                        &mut passthrough,
+                        &mut detach,
+                        &mut to_selector,
+                        &mut confirm,
+                        &mut enter_copy_mode,
+                        &mut paste,
+                        &mut flash,
+                        &mut show_help,
+                        &mut request_session_chooser,
+                        &mut toggle_mouse,
+                        &mut show_pane_numbers,
+                    )?;
+                }
+            }
+            PrefixState::Seq { mut buf, command } => {
+                buf.push(byte);
+                match crate::keys::kitty::classify_esc(&buf) {
+                    crate::keys::kitty::EscSeq::Partial => {
+                        *state = PrefixState::Seq { buf, command };
+                    }
+                    crate::keys::kitty::EscSeq::Invalid => {
+                        // ESC + a plain key (or a bare ESC). In normal mode
+                        // those bytes belong to the pane; after the prefix
+                        // an unknown sequence just cancels command mode.
+                        if !command {
+                            passthrough.extend(buf);
+                        }
+                    }
+                    crate::keys::kitty::EscSeq::Done => {
+                        if command {
+                            let is_key = crate::keys::kitty::parse_csi_u(&buf).is_some();
+                            if !is_key
+                                && let Some(fin) = crate::keys::kitty::final_byte(&buf)
+                                && prefix_focus(stream, fin)?
+                            {
+                                // Arrow / Shift-Tab consumed.
+                            } else if let Some(key) = crate::keys::kitty::parse_csi_u(&buf)
+                                && let Some(cmd) = crate::keys::kitty::command_byte(key)
+                            {
+                                prefix_command(
+                                    cmd,
+                                    stream,
+                                    window_count,
+                                    session_count,
+                                    last_window,
+                                    &mut passthrough,
+                                    &mut detach,
+                                    &mut to_selector,
+                                    &mut confirm,
+                                    &mut enter_copy_mode,
+                                    &mut paste,
+                                    &mut flash,
+                                    &mut show_help,
+                                    &mut request_session_chooser,
+                                    &mut toggle_mouse,
+                                    &mut show_pane_numbers,
+                                )?;
+                            }
+                        } else if crate::keys::kitty::parse_csi_u(&buf)
+                            .is_some_and(crate::keys::kitty::is_prefix)
+                        {
+                            *state = PrefixState::Command;
+                        } else {
+                            passthrough.extend(buf);
+                        }
+                    }
                 }
             }
         }
@@ -3672,6 +3744,9 @@ fn restore_terminal() {
     // Disable mouse reporting we may have enabled, reset scroll region
     // to full screen, show cursor, clear screen.
     let _ = stdout.write_all(mouse::terminal_teardown().as_bytes());
+    // Drop Kitty keyboard mode so the shell outside lrmux still sees
+    // Ctrl-C as 0x03. Harmless on terminals that ignore the sequence.
+    let _ = stdout.write_all(b"\x1b[=0u");
     let _ = stdout.write_all(b"\x1b[r\x1b[?25h\x1b[2J\x1b[H");
     let _ = stdout.flush();
 }
@@ -4670,6 +4745,54 @@ impl Write for TraceStdout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prefix_out(input: &[u8], kitty: u16) -> (Vec<u8>, PrefixState) {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut stream = crate::ipc::ConnStream::Unix(a);
+        let mut state = PrefixState::Normal;
+        let (pass, ..) = process_prefix(input, &mut state, &mut stream, 2, 1, None, kitty).unwrap();
+        (pass, state)
+    }
+
+    #[test]
+    fn kitty_ctrl_dot_and_bracket_pass_through() {
+        let kitty = crate::keys::kitty::DISAMBIGUATE;
+        let (pass, state) = prefix_out(b"\x1b[46;5u\x1b[93;5u", kitty);
+        assert_eq!(pass, b"\x1b[46;5u\x1b[93;5u");
+        assert!(matches!(state, PrefixState::Normal));
+    }
+
+    #[test]
+    fn kitty_ctrl_a_is_still_the_prefix() {
+        let kitty = crate::keys::kitty::DISAMBIGUATE;
+        let (pass, state) = prefix_out(b"\x1b[97;5uc", kitty);
+        // 'c' is consumed as "new window", not forwarded.
+        assert!(pass.is_empty(), "{pass:?}");
+        assert!(matches!(state, PrefixState::Normal));
+        // Split across reads.
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut stream = crate::ipc::ConnStream::Unix(a);
+        let mut state = PrefixState::Normal;
+        let (pass, ..) =
+            process_prefix(b"\x1b[97", &mut state, &mut stream, 1, 1, None, kitty).unwrap();
+        assert!(pass.is_empty());
+        assert!(matches!(state, PrefixState::Seq { command: false, .. }));
+        let (pass, ..) =
+            process_prefix(b";5uhello", &mut state, &mut stream, 1, 1, None, kitty).unwrap();
+        // 'h' is the prefix command (unknown, discarded); the CSI is not forwarded.
+        assert_eq!(pass, b"ello");
+    }
+
+    #[test]
+    fn legacy_prefix_unchanged_when_kitty_off() {
+        let (pass, state) = prefix_out(b"\x01chello", 0);
+        assert_eq!(pass, b"hello");
+        assert!(matches!(state, PrefixState::Normal));
+        // CSI u still passes through for panes that didn't ask for it,
+        // in case the outer terminal sends one anyway.
+        let (pass, _) = prefix_out(b"\x1b[46;5u", 0);
+        assert_eq!(pass, b"\x1b[46;5u");
+    }
 
     #[test]
     fn status_bar_shows_server_next_to_session() {
