@@ -7813,12 +7813,19 @@ fn handle_single_control_command(
                 .unwrap_or(client.session_idx);
             let mut wid_str = String::new();
             if si < sessions.len() {
-                let session = &mut sessions[si];
-                let (rows, cols) = session
+                // iTerm sizes the OS window to the new tab's reported
+                // width/height. Copy the focused window, not whichever
+                // window happens to be first in the session — that first
+                // window is often another iTerm window that was never
+                // resized, and the tab the user just shrank jumps back.
+                let prefer = (si == client.session_idx).then_some(client.active_window);
+                let sizes: Vec<(u16, u16)> = sessions[si]
                     .windows
-                    .first()
+                    .iter()
                     .map(|w| (w.rows, w.cols))
-                    .unwrap_or((24, 80));
+                    .collect();
+                let (rows, cols) = pick_new_window_size(&sizes, prefer);
+                let session = &mut sessions[si];
                 let command = positional.join(" ");
                 // An explicit -n name is user intent — automatic-rename
                 // must not overwrite it.
@@ -8350,6 +8357,18 @@ fn resolve_newwin_session(sessions: &[Session], spec: &str) -> Option<usize> {
     find_session(sessions, &Some(spec.to_string()))
 }
 
+/// Size for a control-mode `new-window`.
+///
+/// `prefer` is the client's active window when the new window is created
+/// in the session that client is viewing. A missing or stale index falls
+/// back to the last window, then to 24×80.
+fn pick_new_window_size(sizes: &[(u16, u16)], prefer: Option<usize>) -> (u16, u16) {
+    prefer
+        .and_then(|i| sizes.get(i).copied())
+        .or_else(|| sizes.last().copied())
+        .unwrap_or((24, 80))
+}
+
 /// Find a window by index (or return the first if index is None).
 fn find_window(session: &Session, index: &Option<String>) -> Option<usize> {
     match index {
@@ -8711,6 +8730,29 @@ fn resolve_session_target(
             sessions.iter().position(|s| s.id == id)
         }
         t => find_session(sessions, &Some(t.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod new_window_size_tests {
+    use super::pick_new_window_size;
+
+    #[test]
+    fn new_tab_keeps_the_focused_window_size() {
+        // First window is another iTerm window still at 238×54. The user
+        // shrank the focused window to 144×48, then opened a tab there.
+        let sizes = [(54, 238), (48, 151), (48, 144)];
+        assert_eq!(pick_new_window_size(&sizes, Some(2)), (48, 144));
+        // The old behavior copied the first window and iTerm grew the
+        // OS window back to 238 columns.
+        assert_ne!(pick_new_window_size(&sizes, Some(2)), sizes[0]);
+    }
+
+    #[test]
+    fn stale_active_index_falls_back_to_the_last_window() {
+        let sizes = [(54, 238), (48, 144)];
+        assert_eq!(pick_new_window_size(&sizes, Some(9)), (48, 144));
+        assert_eq!(pick_new_window_size(&[], Some(0)), (24, 80));
     }
 }
 
