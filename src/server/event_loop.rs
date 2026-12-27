@@ -8787,9 +8787,8 @@ mod layout_change_tests {
         fn decide(zoomed: bool, active: u32, target: u32) -> (bool, u32) {
             if zoomed && active == target {
                 (false, active)
-            } else if zoomed {
-                (true, target)
             } else {
+                // not zoomed, or zoomed onto another pane: zoom/stay zoomed
                 (true, target)
             }
         }

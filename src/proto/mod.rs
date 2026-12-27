@@ -3416,11 +3416,13 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(PROTO_KEEPALIVE, 2);
-        assert!(PROTO_MAX >= PROTO_KEEPALIVE);
-        assert!(PROTO_MAX >= PROTO_PIXEL_GEO);
-        assert!(PROTO_MAX >= PROTO_GRAPHICS_PULL);
-        assert!(PROTO_MAX >= PROTO_KITTY_KEYS);
-        assert!(PROTO_MAX >= PROTO_PANE_IDS);
+        const {
+            assert!(PROTO_MAX >= PROTO_KEEPALIVE);
+            assert!(PROTO_MAX >= PROTO_PIXEL_GEO);
+            assert!(PROTO_MAX >= PROTO_GRAPHICS_PULL);
+            assert!(PROTO_MAX >= PROTO_KITTY_KEYS);
+            assert!(PROTO_MAX >= PROTO_PANE_IDS);
+        }
     }
 
     #[test]

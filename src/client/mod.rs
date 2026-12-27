@@ -2452,7 +2452,7 @@ impl ReconnectState {
 
 fn reconnect_hhmmss(unix_secs: u64) -> String {
     // Use local time via libc so the stamp matches the user's clock.
-    let tt = unix_secs as libc::time_t;
+    let tt = crate::compat::unix_secs_as_time_t(unix_secs);
     let tm = unsafe {
         let mut out: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&tt, &mut out).is_null() {
