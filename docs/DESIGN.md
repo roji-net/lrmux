@@ -716,13 +716,20 @@ Commands that take `-s` / `-t` share one resolver:
 
 `-t` forms:
 
-- `N` — window index in the current/nested session
+- `N` — window index in the current/nested session (renumbers when a tab closes)
+- `@N` — stable window id; uses that window's active pane
+- `%N` — stable pane id, including a pane created by splitting a window
 - `sess` — session on the resolved server
-- `sess:N` — tmux-style session:window-index (`@N` also accepted)
+- `sess:N` — tmux-style session:window-index
+- `sess:@N` / `sess:%N` — session plus a stable window or pane id
 - `srv` — a bare running-server name (first session)
 - `srv:sess` — when `srv` is a live local server and the second part is
   not a bare index
 - `srv:sess:N` — explicit three-part form (also used by `send-keys`)
+
+`lrmux list-windows` / `lsw` prints the ordered tree with these ids and
+the visible window name plus each pane's foreground command. Agents
+should keep `@N` and `%N`. A missing stable id is an error.
 
 Inside a pane, omitted session defaults to `$LRMUX_SESSION` (`$id`).
 Lookups that miss return an error with available names and a "did you

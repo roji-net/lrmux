@@ -2167,10 +2167,9 @@ pub fn run(
                                             line_start,
                                             line_end,
                                             include_headers,
+                                            window_id,
+                                            pane_id,
                                         } => {
-                                            // Name, "$id", or first session when unset.
-                                            let si = find_session(&sessions, &session)
-                                                .filter(|&i| i < sessions.len());
                                             let fmt =
                                                 super::capture::CaptureFormat::from_u8(format);
                                             let history = if history_mode != 0 {
@@ -2181,26 +2180,22 @@ pub fn run(
                                             } else {
                                                 super::capture::CaptureHistory::Visible
                                             };
-                                            let reply: Result<String, String> = if let Some(si) = si
-                                            {
-                                                let wi = match window {
-                                                    Some(w) => Some(w as usize),
-                                                    None => Some(
-                                                        clients[client_idx].active_window.min(
-                                                            sessions[si]
-                                                                .windows
-                                                                .len()
-                                                                .saturating_sub(1),
-                                                        ),
-                                                    ),
-                                                };
-                                                match wi {
-                                                    Some(wi) if wi < sessions[si].windows.len() => {
+                                            let reply: Result<String, String> =
+                                                match resolve_pane_cli(
+                                                    &sessions,
+                                                    clients[client_idx].active_window,
+                                                    &session,
+                                                    window,
+                                                    window_id,
+                                                    pane_id,
+                                                ) {
+                                                    Ok((si, wi, pi)) => {
                                                         let palette = resolve_capture_palette(
-                                                            &sessions, &clients, si, wi, term_fg,
-                                                            term_bg,
+                                                            &sessions, &clients, si, wi, pi,
+                                                            term_fg, term_bg,
                                                         );
-                                                        let pane = sessions[si].windows[wi].pane();
+                                                        let pane =
+                                                            &sessions[si].windows[wi].panes[pi];
                                                         let header =
                                                             super::capture::CaptureHeaderInfo {
                                                                 server: crate::server::server_name(
@@ -2230,17 +2225,8 @@ pub fn run(
                                                             palette,
                                                         ))
                                                     }
-                                                    _ => Err(format!(
-                                                        "session '{}' has no window {}; \
-                                                         windows: {}",
-                                                        sessions[si].name,
-                                                        wi.unwrap_or(0),
-                                                        session_window_names(&sessions[si])
-                                                    )),
-                                                }
-                                            } else {
-                                                Err(no_session_error(&session, &sessions))
-                                            };
+                                                    Err(msg) => Err(msg),
+                                                };
                                             let msg = match reply {
                                                 Ok(content) => proto::encode_server(
                                                     &ServerMsg::WindowCapture { content },
@@ -2255,12 +2241,16 @@ pub fn run(
                                             session,
                                             window,
                                             keys,
+                                            window_id,
+                                            pane_id,
                                         } => {
                                             let (ok, reason) = handle_send_keys(
                                                 &mut sessions,
                                                 clients[client_idx].active_window,
                                                 &session,
                                                 window,
+                                                window_id,
+                                                pane_id,
                                                 &keys,
                                             );
                                             crate::log::info(&format!(
@@ -2278,12 +2268,16 @@ pub fn run(
                                             session,
                                             window,
                                             events,
+                                            window_id,
+                                            pane_id,
                                         } => {
                                             let (ok, reason) = handle_send_event(
                                                 &mut sessions,
                                                 clients[client_idx].active_window,
                                                 &session,
                                                 window,
+                                                window_id,
+                                                pane_id,
                                                 &events,
                                             );
                                             crate::log::info(&format!(
@@ -2295,6 +2289,21 @@ pub fn run(
                                                     ok,
                                                     reason,
                                                 });
+                                            let _ = client_send(&mut clients[client_idx], &msg);
+                                        }
+                                        ClientMsg::ListWindows { session } => {
+                                            let msg = match build_window_tree(
+                                                &sessions, &clients, &session,
+                                            ) {
+                                                Ok(tree) => {
+                                                    proto::encode_server(&ServerMsg::WindowTree {
+                                                        sessions: tree,
+                                                    })
+                                                }
+                                                Err(msg) => {
+                                                    proto::encode_server(&ServerMsg::Error { msg })
+                                                }
+                                            };
                                             let _ = client_send(&mut clients[client_idx], &msg);
                                         }
                                         ClientMsg::GetLog => {
@@ -2583,12 +2592,16 @@ pub fn run(
                                 session,
                                 window,
                                 keys,
+                                window_id,
+                                pane_id,
                             } => {
                                 let (ok, reason) = handle_send_keys(
                                     &mut sessions,
                                     clients[client_idx].active_window,
                                     &session,
                                     window,
+                                    window_id,
+                                    pane_id,
                                     &keys,
                                 );
                                 crate::log::info(&format!(
@@ -2603,12 +2616,16 @@ pub fn run(
                                 session,
                                 window,
                                 events,
+                                window_id,
+                                pane_id,
                             } => {
                                 let (ok, reason) = handle_send_event(
                                     &mut sessions,
                                     clients[client_idx].active_window,
                                     &session,
                                     window,
+                                    window_id,
+                                    pane_id,
                                     &events,
                                 );
                                 crate::log::info(&format!(
@@ -4339,14 +4356,60 @@ fn session_window_names(session: &Session) -> String {
         .join(", ")
 }
 
-/// Resolve a SendKeys/SendEvent target to (session_idx, window_idx).
-/// `Err` covers unknown session and window index out of range.
-fn resolve_send_target(
+/// Resolve a CLI capture/send target to `(session, window, pane)`.
+///
+/// `%pane` and `@window` are stable ids and win over the positional
+/// `window` index. A missing id is an error — it does not fall through
+/// to an index. `@window` uses that window's active pane unless `%pane`
+/// is also set.
+fn resolve_pane_cli(
     sessions: &[Session],
     active_window: usize,
     session: &Option<String>,
     window: Option<u8>,
-) -> Result<(usize, usize), String> {
+    window_id: Option<u32>,
+    pane_id: Option<u32>,
+) -> Result<(usize, usize, usize), String> {
+    if let Some(pid) = pane_id {
+        let Some((si, wi, pi)) = find_pane_by_id(sessions, pid) else {
+            return Err(format!("no pane %{pid}"));
+        };
+        if let Some(name) = session
+            && sessions[si].name != *name
+            && sessions[si].id_str() != *name
+        {
+            return Err(format!(
+                "pane %{pid} is not in session '{name}' (it is in '{}')",
+                sessions[si].name
+            ));
+        }
+        if let Some(wid) = window_id
+            && sessions[si].windows[wi].id != wid
+        {
+            return Err(format!("pane %{pid} is not in window @{wid}"));
+        }
+        return Ok((si, wi, pi));
+    }
+    if let Some(wid) = window_id {
+        for (si, sess) in sessions.iter().enumerate() {
+            if let Some(wi) = sess.windows.iter().position(|w| w.id == wid) {
+                if let Some(name) = session
+                    && sess.name != *name
+                    && sess.id_str() != *name
+                {
+                    return Err(format!(
+                        "window @{wid} is not in session '{name}' (it is in '{}')",
+                        sess.name
+                    ));
+                }
+                let pi = sess.windows[wi]
+                    .active_pane
+                    .min(sess.windows[wi].panes.len().saturating_sub(1));
+                return Ok((si, wi, pi));
+            }
+        }
+        return Err(format!("no window @{wid}"));
+    }
     let si = match find_session(sessions, session).filter(|&i| i < sessions.len()) {
         Some(i) => i,
         None => return Err(no_session_error(session, sessions)),
@@ -4364,7 +4427,89 @@ fn resolve_send_target(
             session_window_names(sess)
         ));
     }
-    Ok((si, wi))
+    let pi = sess.windows[wi]
+        .active_pane
+        .min(sess.windows[wi].panes.len().saturating_sub(1));
+    Ok((si, wi, pi))
+}
+
+/// Build the ordered session/window/pane tree for `list-windows`.
+fn build_window_tree(
+    sessions: &[Session],
+    clients: &[ClientConn],
+    filter: &Option<String>,
+) -> Result<Vec<proto::WindowTreeSession>, String> {
+    let indexes = list_window_sessions(sessions, filter)?;
+    let mut out = Vec::with_capacity(indexes.len());
+    for si in indexes {
+        let sess = &sessions[si];
+        let mut windows = Vec::with_capacity(sess.windows.len());
+        for (wi, window) in sess.windows.iter().enumerate() {
+            let viewed = clients
+                .iter()
+                .any(|c| c.attach && !c.is_control && c.session_idx == si && c.active_window == wi);
+            let mut panes = Vec::with_capacity(window.panes.len());
+            for (pi, pane) in window.panes.iter().enumerate() {
+                let command = if pane.exited {
+                    "exited".to_string()
+                } else {
+                    crate::pty::pty_foreground_command(pane.pty_fd()).unwrap_or_default()
+                };
+                panes.push(proto::WindowTreePane {
+                    id: pane.id,
+                    index: pi as u16,
+                    cols: pane.cols,
+                    rows: pane.rows,
+                    active: pi == window.active_pane,
+                    exited: pane.exited,
+                    command,
+                });
+            }
+            windows.push(proto::WindowTreeWindow {
+                id: window.id,
+                index: wi as u16,
+                name: window.name.clone(),
+                cols: window.cols,
+                rows: window.rows,
+                zoomed: window.zoomed,
+                activity: window.activity,
+                viewed,
+                panes,
+            });
+        }
+        out.push(proto::WindowTreeSession {
+            id: sess.id,
+            name: sess.name.clone(),
+            windows,
+        });
+    }
+    Ok(out)
+}
+
+fn list_window_sessions(
+    sessions: &[Session],
+    filter: &Option<String>,
+) -> Result<Vec<usize>, String> {
+    let Some(spec) = filter.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok((0..sessions.len()).collect());
+    };
+    if let Some(pid) = spec.strip_prefix('%').and_then(|s| s.parse::<u32>().ok()) {
+        return find_pane_by_id(sessions, pid)
+            .map(|(si, _, _)| vec![si])
+            .ok_or_else(|| format!("no pane %{pid}"));
+    }
+    if let Some(wid) = spec.strip_prefix('@').and_then(|s| s.parse::<u32>().ok()) {
+        for (si, sess) in sessions.iter().enumerate() {
+            if sess.windows.iter().any(|w| w.id == wid) {
+                return Ok(vec![si]);
+            }
+        }
+        return Err(format!("no window @{wid}"));
+    }
+    find_session(sessions, &Some(spec.to_string()))
+        .filter(|&i| i < sessions.len())
+        .map(|si| vec![si])
+        .ok_or_else(|| no_session_error(&Some(spec.to_string()), sessions))
 }
 
 /// Resolve a SendKeys target and write the keys (translated for the
@@ -4376,18 +4521,26 @@ fn handle_send_keys(
     active_window: usize,
     session: &Option<String>,
     window: Option<u8>,
+    window_id: Option<u32>,
+    pane_id: Option<u32>,
     keys: &[u8],
 ) -> (bool, String) {
-    let (si, wi) = match resolve_send_target(sessions, active_window, session, window) {
-        Ok(t) => t,
-        Err(e) => return (false, e),
-    };
+    let (si, wi, pi) =
+        match resolve_pane_cli(sessions, active_window, session, window, window_id, pane_id) {
+            Ok(t) => t,
+            Err(e) => return (false, e),
+        };
     let sess = &mut sessions[si];
     let n = keys.len();
-    match deliver_keys(sess.windows[wi].pane_mut(), keys) {
+    let pane = &mut sess.windows[wi].panes[pi];
+    let pane_label = pane.id_str();
+    match deliver_keys(pane, keys) {
         Ok(()) => (
             true,
-            format!("wrote {n} bytes to session '{}' window {wi}", sess.name),
+            format!(
+                "wrote {n} bytes to session '{}' window {wi} pane {pane_label}",
+                sess.name
+            ),
         ),
         Err(e) => (false, format!("pty write failed: {e}")),
     }
@@ -4403,16 +4556,19 @@ fn handle_send_event(
     active_window: usize,
     session: &Option<String>,
     window: Option<u8>,
+    window_id: Option<u32>,
+    pane_id: Option<u32>,
     events: &[proto::InputEvent],
 ) -> (bool, String) {
     if events.is_empty() {
         return (false, "no events".into());
     }
-    let (si, wi) = match resolve_send_target(sessions, active_window, session, window) {
-        Ok(t) => t,
-        Err(e) => return (false, e),
-    };
-    let pane = sessions[si].windows[wi].pane_mut();
+    let (si, wi, pi) =
+        match resolve_pane_cli(sessions, active_window, session, window, window_id, pane_id) {
+            Ok(t) => t,
+            Err(e) => return (false, e),
+        };
+    let pane = &mut sessions[si].windows[wi].panes[pi];
     let data = match encode_input_events(pane, events) {
         Ok(d) => d,
         Err(e) => return (false, e),
@@ -4514,13 +4670,15 @@ fn resolve_capture_palette(
     clients: &[ClientConn],
     session_idx: usize,
     window_idx: usize,
+    pane_idx: usize,
     term_fg: Option<(u8, u8, u8)>,
     term_bg: Option<(u8, u8, u8)>,
 ) -> super::capture::TerminalPalette {
     let mut pal = sessions
         .get(session_idx)
         .and_then(|s| s.windows.get(window_idx))
-        .map(|w| w.pane().terminal_palette())
+        .and_then(|w| w.panes.get(pane_idx))
+        .map(|p| p.terminal_palette())
         .unwrap_or_default();
     for c in clients {
         if c.attach
@@ -5301,6 +5459,37 @@ fn send_grid_update<W: Write>(
     proto::send(writer, &msg)
 }
 
+/// Trailing stable ids on SendKeys/SendEvent: flags then optional u32s.
+fn decode_legacy_stable_ids(data: &[u8]) -> io::Result<(Option<u32>, Option<u32>)> {
+    if data.is_empty() {
+        return Ok((None, None));
+    }
+    let flags = data[0];
+    let mut off = 1usize;
+    let take = |off: &mut usize| -> io::Result<u32> {
+        if data.len() < *off + 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "stable id truncated",
+            ));
+        }
+        let id = u32::from_le_bytes([data[*off], data[*off + 1], data[*off + 2], data[*off + 3]]);
+        *off += 4;
+        Ok(id)
+    };
+    let window_id = if flags & 0x01 != 0 {
+        Some(take(&mut off)?)
+    } else {
+        None
+    };
+    let pane_id = if flags & 0x02 != 0 {
+        Some(take(&mut off)?)
+    } else {
+        None
+    };
+    Ok((window_id, pane_id))
+}
+
 /// Try to parse a complete frame from the buffer.
 fn try_parse_frame(buf: &mut Vec<u8>) -> io::Result<Option<ClientMsg>> {
     if buf.len() < 4 {
@@ -5690,8 +5879,7 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> io::Result<Option<ClientMsg>> {
                 (None, None)
             };
             let trailer = &data[off.min(data.len())..];
-            let (history_mode, line_start, line_end, include_headers) =
-                proto::decode_capture_window_trailer(trailer);
+            let trailer = proto::decode_capture_trailer(trailer);
             ClientMsg::CaptureWindow {
                 session,
                 window,
@@ -5699,10 +5887,12 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> io::Result<Option<ClientMsg>> {
                 colors,
                 term_fg,
                 term_bg,
-                history_mode,
-                line_start,
-                line_end,
-                include_headers,
+                history_mode: trailer.history_mode,
+                line_start: trailer.line_start,
+                line_end: trailer.line_end,
+                include_headers: trailer.include_headers,
+                window_id: trailer.window_id,
+                pane_id: trailer.pane_id,
             }
         }
         0x14 => {
@@ -5771,14 +5961,18 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> io::Result<Option<ClientMsg>> {
                         "SendKeys keys truncated",
                     ));
                 }
+                off = kstart + klen;
                 data[kstart..kstart + klen].to_vec()
             } else {
                 Vec::new()
             };
+            let (window_id, pane_id) = decode_legacy_stable_ids(&data[off.min(data.len())..])?;
             ClientMsg::SendKeys {
                 session,
                 window,
                 keys,
+                window_id,
+                pane_id,
             }
         }
         0x1f => {
@@ -5856,10 +6050,13 @@ fn try_parse_frame(buf: &mut Vec<u8>) -> io::Result<Option<ClientMsg>> {
                 });
                 off += 7;
             }
+            let (window_id, pane_id) = decode_legacy_stable_ids(&data[off.min(data.len())..])?;
             ClientMsg::SendEvent {
                 session,
                 window,
                 events,
+                window_id,
+                pane_id,
             }
         }
         0x15 => ClientMsg::GetLog,

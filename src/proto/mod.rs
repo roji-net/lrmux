@@ -27,7 +27,7 @@ use crate::grid::{Attr, Cell, Color};
 pub const PROTO_MIN: u16 = 1;
 /// Newest wire protocol version this build speaks. Bump when the wire
 /// format changes in a way trailing optional fields can't cover.
-pub const PROTO_MAX: u16 = 6;
+pub const PROTO_MAX: u16 = 7;
 /// Version assumed for peers that send no proto fields
 /// (pre-versioning builds).
 pub const PROTO_LEGACY: u16 = 1;
@@ -44,6 +44,9 @@ pub const PROTO_GRAPHICS_PULL: u16 = 5;
 /// First version that reports the focused pane's Kitty keyboard flags
 /// (`KeyboardFlags`) so the client can enable the same mode on the outer TTY.
 pub const PROTO_KITTY_KEYS: u16 = 6;
+/// First version with stable window/pane ids on capture/send and
+/// `ListWindows` / `WindowTree` (proto ≥ 7).
+pub const PROTO_PANE_IDS: u16 = 7;
 
 thread_local! {
     /// When encoding/decoding grid cells, include combining-mark trailer
@@ -112,6 +115,42 @@ fn push_proto_range(payload: &mut Vec<u8>) {
     let range = proto_range();
     payload.extend_from_slice(&range.min.to_le_bytes());
     payload.extend_from_slice(&range.max.to_le_bytes());
+}
+
+/// One pane in a [`WindowTree`] response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowTreePane {
+    pub id: u32,
+    pub index: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub active: bool,
+    pub exited: bool,
+    /// Foreground command (`zsh`, `vim`, …), or empty when unknown.
+    pub command: String,
+}
+
+/// One window in a [`WindowTree`] response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowTreeWindow {
+    pub id: u32,
+    pub index: u16,
+    pub name: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub zoomed: bool,
+    pub activity: bool,
+    /// True when an attached client is viewing this window.
+    pub viewed: bool,
+    pub panes: Vec<WindowTreePane>,
+}
+
+/// One session in a [`WindowTree`] response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowTreeSession {
+    pub id: u32,
+    pub name: String,
+    pub windows: Vec<WindowTreeWindow>,
 }
 
 /// One live attachment reported in a `SessionList` response.
@@ -275,6 +314,10 @@ pub enum ClientMsg {
         line_start: i32,
         line_end: i32,
         include_headers: bool,
+        /// Stable window id (`@N`). Proto ≥ [`PROTO_PANE_IDS`]. Wins over `window`.
+        window_id: Option<u32>,
+        /// Stable pane id (`%N`). Proto ≥ [`PROTO_PANE_IDS`]. Selects that pane.
+        pane_id: Option<u32>,
     },
     /// Send keys to a specific window's PTY (CLI: send-keys).
     /// If session is None, uses the first session.
@@ -283,6 +326,10 @@ pub enum ClientMsg {
         session: Option<String>,
         window: Option<u8>,
         keys: Vec<u8>,
+        /// Stable window id (`@N`). Proto ≥ [`PROTO_PANE_IDS`].
+        window_id: Option<u32>,
+        /// Stable pane id (`%N`). Proto ≥ [`PROTO_PANE_IDS`].
+        pane_id: Option<u32>,
     },
     /// Inject synthetic input events into a window's PTY (CLI: send-event).
     /// Mouse reports are encoded server-side in the pane's negotiated
@@ -292,7 +339,14 @@ pub enum ClientMsg {
         session: Option<String>,
         window: Option<u8>,
         events: Vec<InputEvent>,
+        /// Stable window id (`@N`). Proto ≥ [`PROTO_PANE_IDS`].
+        window_id: Option<u32>,
+        /// Stable pane id (`%N`). Proto ≥ [`PROTO_PANE_IDS`].
+        pane_id: Option<u32>,
     },
+    /// List sessions, windows, and panes with stable ids (CLI: list-windows).
+    /// `session` filters by name or `$id`. None lists every session.
+    ListWindows { session: Option<String> },
     /// Request the server's in-memory ring log.
     GetLog,
     /// Control mode client identifies itself.
@@ -541,6 +595,8 @@ pub enum ServerMsg {
     /// The client applies `CSI = flags u` on the outer terminal so chords
     /// with no legacy byte (Ctrl-., Ctrl-], …) reach the pane.
     KeyboardFlags { flags: u16 },
+    /// Ordered session/window/pane tree (response to ListWindows, proto ≥ [`PROTO_PANE_IDS`]).
+    WindowTree { sessions: Vec<WindowTreeSession> },
 }
 
 /// A synthetic input event carried by `ClientMsg::SendEvent`.
@@ -608,6 +664,7 @@ const C_PING: u8 = 0x27;
 const C_PONG: u8 = 0x28;
 const C_TERM_PIXEL_GEO: u8 = 0x29;
 const C_GRAPHICS_WANT: u8 = 0x2a;
+const C_LIST_WINDOWS: u8 = 0x2b;
 
 const S_IDENTIFY_ACK: u8 = 0x10;
 const S_GRID_SNAPSHOT: u8 = 0x11;
@@ -634,6 +691,7 @@ const S_GRAPHICS_TRANSMIT: u8 = 0x25;
 const S_GRAPHICS_DELETE: u8 = 0x26;
 const S_GRAPHICS_READY: u8 = 0x27;
 const S_KEYBOARD_FLAGS: u8 = 0x28;
+const S_WINDOW_TREE: u8 = 0x29;
 
 // ── Encode ──────────────────────────────────────────────────────────
 
@@ -774,6 +832,8 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             line_start,
             line_end,
             include_headers,
+            window_id,
+            pane_id,
         } => {
             payload.push(C_CAPTURE_WINDOW);
             match session {
@@ -833,11 +893,21 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
                 payload.extend_from_slice(&line_start.to_le_bytes());
                 payload.extend_from_slice(&line_end.to_le_bytes());
             }
+            // Kind 3 follows the history trailer so a positional capture
+            // stays byte-identical for older servers. Clients must not
+            // send kind 3 unless the negotiated proto is ≥ PROTO_PANE_IDS:
+            // older decoders treat any unknown non-zero kind as full history.
+            if window_id.is_some() || pane_id.is_some() {
+                payload.push(3);
+                push_stable_ids(&mut payload, *window_id, *pane_id);
+            }
         }
         ClientMsg::SendKeys {
             session,
             window,
             keys,
+            window_id,
+            pane_id,
         } => {
             payload.push(C_SEND_KEYS);
             match session {
@@ -857,11 +927,16 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             }
             payload.extend_from_slice(&(keys.len() as u32).to_le_bytes());
             payload.extend_from_slice(keys);
+            if window_id.is_some() || pane_id.is_some() {
+                push_stable_ids(&mut payload, *window_id, *pane_id);
+            }
         }
         ClientMsg::SendEvent {
             session,
             window,
             events,
+            window_id,
+            pane_id,
         } => {
             payload.push(C_SEND_EVENT);
             match session {
@@ -886,6 +961,20 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
                 payload.extend_from_slice(&ev.x.to_le_bytes());
                 payload.extend_from_slice(&ev.y.to_le_bytes());
                 payload.push(if ev.release { 1 } else { 0 });
+            }
+            if window_id.is_some() || pane_id.is_some() {
+                push_stable_ids(&mut payload, *window_id, *pane_id);
+            }
+        }
+        ClientMsg::ListWindows { session } => {
+            payload.push(C_LIST_WINDOWS);
+            match session {
+                Some(s) => {
+                    payload.push(1);
+                    payload.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                    payload.extend_from_slice(s.as_bytes());
+                }
+                None => payload.push(0),
             }
         }
         ClientMsg::GetLog => {
@@ -1335,6 +1424,35 @@ pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
             payload.push(S_KEYBOARD_FLAGS);
             payload.extend_from_slice(&flags.to_le_bytes());
         }
+        ServerMsg::WindowTree { sessions } => {
+            payload.push(S_WINDOW_TREE);
+            payload.extend_from_slice(&(sessions.len() as u32).to_le_bytes());
+            for session in sessions {
+                payload.extend_from_slice(&session.id.to_le_bytes());
+                push_len_string(&mut payload, &session.name);
+                payload.extend_from_slice(&(session.windows.len() as u32).to_le_bytes());
+                for window in &session.windows {
+                    payload.extend_from_slice(&window.id.to_le_bytes());
+                    payload.extend_from_slice(&window.index.to_le_bytes());
+                    push_len_string(&mut payload, &window.name);
+                    payload.extend_from_slice(&window.cols.to_le_bytes());
+                    payload.extend_from_slice(&window.rows.to_le_bytes());
+                    payload.push(window.zoomed as u8);
+                    payload.push(window.activity as u8);
+                    payload.push(window.viewed as u8);
+                    payload.extend_from_slice(&(window.panes.len() as u32).to_le_bytes());
+                    for pane in &window.panes {
+                        payload.extend_from_slice(&pane.id.to_le_bytes());
+                        payload.extend_from_slice(&pane.index.to_le_bytes());
+                        payload.extend_from_slice(&pane.cols.to_le_bytes());
+                        payload.extend_from_slice(&pane.rows.to_le_bytes());
+                        payload.push(pane.active as u8);
+                        payload.push(pane.exited as u8);
+                        push_len_string(&mut payload, &pane.command);
+                    }
+                }
+            }
+        }
     }
     frame(payload)
 }
@@ -1675,8 +1793,7 @@ fn decode_client_body(tag: u8, data: &[u8]) -> io::Result<ClientMsg> {
             } else {
                 (None, None)
             };
-            let (history_mode, line_start, line_end, include_headers) =
-                decode_capture_window_trailer(r);
+            let trailer = decode_capture_trailer(r);
             Ok(ClientMsg::CaptureWindow {
                 session,
                 window,
@@ -1684,10 +1801,12 @@ fn decode_client_body(tag: u8, data: &[u8]) -> io::Result<ClientMsg> {
                 colors,
                 term_fg,
                 term_bg,
-                history_mode,
-                line_start,
-                line_end,
-                include_headers,
+                history_mode: trailer.history_mode,
+                line_start: trailer.line_start,
+                line_end: trailer.line_end,
+                include_headers: trailer.include_headers,
+                window_id: trailer.window_id,
+                pane_id: trailer.pane_id,
             })
         }
         C_SEND_KEYS => {
@@ -1710,11 +1829,21 @@ fn decode_client_body(tag: u8, data: &[u8]) -> io::Result<ClientMsg> {
                 None
             };
             let klen = read_u32(&mut r)? as usize;
+            if r.len() < klen {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "SendKeys keys truncated",
+                ));
+            }
             let keys = r[..klen].to_vec();
+            r = &r[klen..];
+            let (window_id, pane_id) = decode_stable_ids(&mut r)?;
             Ok(ClientMsg::SendKeys {
                 session,
                 window,
                 keys,
+                window_id,
+                pane_id,
             })
         }
         C_SEND_EVENT => {
@@ -1752,11 +1881,23 @@ fn decode_client_body(tag: u8, data: &[u8]) -> io::Result<ClientMsg> {
                     release,
                 });
             }
+            let (window_id, pane_id) = decode_stable_ids(&mut r)?;
             Ok(ClientMsg::SendEvent {
                 session,
                 window,
                 events,
+                window_id,
+                pane_id,
             })
+        }
+        C_LIST_WINDOWS => {
+            let session = if r.first() == Some(&1) {
+                r = &r[1..];
+                Some(read_len_string(&mut r)?)
+            } else {
+                None
+            };
+            Ok(ClientMsg::ListWindows { session })
         }
         C_GET_LOG => Ok(ClientMsg::GetLog),
         C_IDENTIFY_CONTROL => decode_identify_control(&mut r).map(|(m, _)| m),
@@ -2319,6 +2460,7 @@ pub fn decode_server<R: Read + ?Sized>(reader: &mut R) -> io::Result<ServerMsg> 
             let flags = read_u16(&mut r)?;
             Ok(ServerMsg::KeyboardFlags { flags })
         }
+        S_WINDOW_TREE => decode_window_tree(&mut r),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown server msg type: {tag}"),
@@ -2421,32 +2563,187 @@ fn read_optional_string(r: &mut &[u8]) -> io::Result<String> {
     Ok(s)
 }
 
+/// CaptureWindow trailer: history/header options plus optional stable ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaptureTrailer {
+    pub history_mode: u8,
+    pub line_start: i32,
+    pub line_end: i32,
+    pub include_headers: bool,
+    pub window_id: Option<u32>,
+    pub pane_id: Option<u32>,
+}
+
 /// Decode CaptureWindow trailing history/header options.
 /// Returns `(history_mode, line_start, line_end, include_headers)`.
 pub(crate) fn decode_capture_window_trailer(r: &[u8]) -> (u8, i32, i32, bool) {
-    match r.first().copied() {
+    let t = decode_capture_trailer(r);
+    (t.history_mode, t.line_start, t.line_end, t.include_headers)
+}
+
+/// Decode the CaptureWindow trailer, including proto ≥ 7 stable ids.
+///
+/// Kind 3 is stable ids and must not be treated as history. Older servers
+/// still map any unknown non-zero kind to full history, so clients only
+/// emit kind 3 after negotiating [`PROTO_PANE_IDS`].
+pub(crate) fn decode_capture_trailer(r: &[u8]) -> CaptureTrailer {
+    let mut rest = r;
+    let (history_mode, line_start, line_end, include_headers) = match rest.first().copied() {
+        Some(3) => {
+            rest = &rest[1..];
+            let (window_id, pane_id) = decode_stable_ids_bytes(rest);
+            return CaptureTrailer {
+                history_mode: 0,
+                line_start: 0,
+                line_end: 0,
+                include_headers: false,
+                window_id,
+                pane_id,
+            };
+        }
         // kind 2: flags + start/end i32.
-        Some(2) if r.len() >= 10 => {
-            let flags = r[1];
-            let start = i32::from_le_bytes([r[2], r[3], r[4], r[5]]);
-            let end = i32::from_le_bytes([r[6], r[7], r[8], r[9]]);
+        Some(2) if rest.len() >= 10 => {
+            let flags = rest[1];
+            let start = i32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]);
+            let end = i32::from_le_bytes([rest[6], rest[7], rest[8], rest[9]]);
+            rest = &rest[10..];
             let headers = flags & 0x01 != 0;
             let history = if flags & 0x02 != 0 { 1 } else { 0 };
             (history, start, end, headers)
         }
         Some(2) => {
-            let flags = r.get(1).copied().unwrap_or(0);
-            (
-                if flags & 0x02 != 0 { 1 } else { 0 },
-                i32::MIN,
-                i32::MAX,
-                flags & 0x01 != 0,
-            )
+            let flags = rest.get(1).copied().unwrap_or(0);
+            return CaptureTrailer {
+                history_mode: if flags & 0x02 != 0 { 1 } else { 0 },
+                line_start: i32::MIN,
+                line_end: i32::MAX,
+                include_headers: flags & 0x01 != 0,
+                window_id: None,
+                pane_id: None,
+            };
         }
-        // kind 1 (and any other non-zero): full history, no headers.
-        Some(b) if b != 0 => (1, i32::MIN, i32::MAX, false),
-        _ => (0, 0, 0, false),
+        // kind 1: full history, no headers.
+        Some(1) => {
+            rest = &rest[1..];
+            (1, i32::MIN, i32::MAX, false)
+        }
+        // Any other non-zero kind: historical "full history" fallback.
+        Some(b) if b != 0 => {
+            rest = &rest[1..];
+            (1, i32::MIN, i32::MAX, false)
+        }
+        Some(_) => {
+            rest = &rest[1..];
+            (0, 0, 0, false)
+        }
+        None => (0, 0, 0, false),
+    };
+    let (window_id, pane_id) = if rest.first() == Some(&3) {
+        decode_stable_ids_bytes(&rest[1..])
+    } else {
+        (None, None)
+    };
+    CaptureTrailer {
+        history_mode,
+        line_start,
+        line_end,
+        include_headers,
+        window_id,
+        pane_id,
     }
+}
+
+fn push_len_string(payload: &mut Vec<u8>, s: &str) {
+    payload.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    payload.extend_from_slice(s.as_bytes());
+}
+
+/// Trailing stable ids: flags (bit0 = window, bit1 = pane) then optional u32s.
+fn push_stable_ids(payload: &mut Vec<u8>, window_id: Option<u32>, pane_id: Option<u32>) {
+    let mut flags = 0u8;
+    if window_id.is_some() {
+        flags |= 0x01;
+    }
+    if pane_id.is_some() {
+        flags |= 0x02;
+    }
+    payload.push(flags);
+    if let Some(id) = window_id {
+        payload.extend_from_slice(&id.to_le_bytes());
+    }
+    if let Some(id) = pane_id {
+        payload.extend_from_slice(&id.to_le_bytes());
+    }
+}
+
+fn decode_stable_ids(r: &mut &[u8]) -> io::Result<(Option<u32>, Option<u32>)> {
+    if r.is_empty() {
+        return Ok((None, None));
+    }
+    let flags = read_u8(r)?;
+    let window_id = if flags & 0x01 != 0 {
+        Some(read_u32(r)?)
+    } else {
+        None
+    };
+    let pane_id = if flags & 0x02 != 0 {
+        Some(read_u32(r)?)
+    } else {
+        None
+    };
+    Ok((window_id, pane_id))
+}
+
+fn decode_stable_ids_bytes(r: &[u8]) -> (Option<u32>, Option<u32>) {
+    let mut r = r;
+    decode_stable_ids(&mut r).unwrap_or((None, None))
+}
+
+fn decode_window_tree(r: &mut &[u8]) -> io::Result<ServerMsg> {
+    let session_count = read_u32(r)? as usize;
+    let mut sessions = Vec::with_capacity(session_count);
+    for _ in 0..session_count {
+        let id = read_u32(r)?;
+        let name = read_len_string(r)?;
+        let window_count = read_u32(r)? as usize;
+        let mut windows = Vec::with_capacity(window_count);
+        for _ in 0..window_count {
+            let wid = read_u32(r)?;
+            let index = read_u16(r)?;
+            let wname = read_len_string(r)?;
+            let cols = read_u16(r)?;
+            let rows = read_u16(r)?;
+            let zoomed = read_u8(r)? != 0;
+            let activity = read_u8(r)? != 0;
+            let viewed = read_u8(r)? != 0;
+            let pane_count = read_u32(r)? as usize;
+            let mut panes = Vec::with_capacity(pane_count);
+            for _ in 0..pane_count {
+                panes.push(WindowTreePane {
+                    id: read_u32(r)?,
+                    index: read_u16(r)?,
+                    cols: read_u16(r)?,
+                    rows: read_u16(r)?,
+                    active: read_u8(r)? != 0,
+                    exited: read_u8(r)? != 0,
+                    command: read_len_string(r)?,
+                });
+            }
+            windows.push(WindowTreeWindow {
+                id: wid,
+                index,
+                name: wname,
+                cols,
+                rows,
+                zoomed,
+                activity,
+                viewed,
+                panes,
+            });
+        }
+        sessions.push(WindowTreeSession { id, name, windows });
+    }
+    Ok(ServerMsg::WindowTree { sessions })
 }
 
 fn read_u8(r: &mut &[u8]) -> io::Result<u8> {
@@ -2719,6 +3016,8 @@ mod tests {
         let msg = encode_client(&ClientMsg::SendEvent {
             session: Some("work".into()),
             window: Some(2),
+            window_id: None,
+            pane_id: None,
             events: vec![
                 InputEvent {
                     kind: EV_MOUSE,
@@ -2748,6 +3047,7 @@ mod tests {
                 session,
                 window,
                 events,
+                ..
             } => {
                 assert_eq!(session.as_deref(), Some("work"));
                 assert_eq!(window, Some(2));
@@ -2765,6 +3065,8 @@ mod tests {
         let msg = encode_client(&ClientMsg::SendEvent {
             session: None,
             window: None,
+            window_id: None,
+            pane_id: None,
             events: vec![],
         });
         match decode_client(&mut &msg[..]).unwrap() {
@@ -2772,6 +3074,7 @@ mod tests {
                 session,
                 window,
                 events,
+                ..
             } => {
                 assert!(session.is_none());
                 assert!(window.is_none());
@@ -3117,6 +3420,7 @@ mod tests {
         assert!(PROTO_MAX >= PROTO_PIXEL_GEO);
         assert!(PROTO_MAX >= PROTO_GRAPHICS_PULL);
         assert!(PROTO_MAX >= PROTO_KITTY_KEYS);
+        assert!(PROTO_MAX >= PROTO_PANE_IDS);
     }
 
     #[test]
@@ -3217,6 +3521,8 @@ mod tests {
             line_start: i32::MIN,
             line_end: i32::MAX,
             include_headers: false,
+            window_id: None,
+            pane_id: None,
         });
         match decode_client(&mut &with_sb[..]).unwrap() {
             ClientMsg::CaptureWindow {
@@ -3244,6 +3550,8 @@ mod tests {
             line_start: -100,
             line_end: i32::MAX,
             include_headers: true,
+            window_id: None,
+            pane_id: None,
         });
         match decode_client(&mut &ranged[..]).unwrap() {
             ClientMsg::CaptureWindow {
@@ -3274,6 +3582,8 @@ mod tests {
             line_start: 0,
             line_end: 0,
             include_headers: true,
+            window_id: None,
+            pane_id: None,
         });
         match decode_client(&mut &headers_only[..]).unwrap() {
             ClientMsg::CaptureWindow {
@@ -3306,6 +3616,151 @@ mod tests {
             } => {
                 assert_eq!(history_mode, 1);
                 assert_eq!((line_start, line_end), (i32::MIN, i32::MAX));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capture_and_send_stable_ids_roundtrip() {
+        let cap = encode_client(&ClientMsg::CaptureWindow {
+            session: Some("main".into()),
+            window: None,
+            format: 0,
+            colors: false,
+            term_fg: None,
+            term_bg: None,
+            history_mode: 1,
+            line_start: -20,
+            line_end: i32::MAX,
+            include_headers: true,
+            window_id: Some(300),
+            pane_id: Some(62),
+        });
+        match decode_client(&mut &cap[..]).unwrap() {
+            ClientMsg::CaptureWindow {
+                history_mode,
+                line_start,
+                include_headers,
+                window_id,
+                pane_id,
+                ..
+            } => {
+                assert_eq!(history_mode, 1);
+                assert_eq!(line_start, -20);
+                assert!(include_headers);
+                assert_eq!(window_id, Some(300));
+                assert_eq!(pane_id, Some(62));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Kind 3 alone is ids, not the historical "unknown kind = full history".
+        let ids_only = encode_client(&ClientMsg::CaptureWindow {
+            session: None,
+            window: None,
+            format: 0,
+            colors: false,
+            term_fg: None,
+            term_bg: None,
+            history_mode: 0,
+            line_start: 0,
+            line_end: 0,
+            include_headers: false,
+            window_id: None,
+            pane_id: Some(7),
+        });
+        match decode_client(&mut &ids_only[..]).unwrap() {
+            ClientMsg::CaptureWindow {
+                history_mode,
+                pane_id,
+                window_id,
+                ..
+            } => {
+                assert_eq!(history_mode, 0);
+                assert_eq!(pane_id, Some(7));
+                assert_eq!(window_id, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let keys = encode_client(&ClientMsg::SendKeys {
+            session: Some("main".into()),
+            window: None,
+            keys: b"hi".to_vec(),
+            window_id: Some(4),
+            pane_id: Some(8),
+        });
+        match decode_client(&mut &keys[..]).unwrap() {
+            ClientMsg::SendKeys {
+                keys,
+                window_id,
+                pane_id,
+                ..
+            } => {
+                assert_eq!(keys, b"hi");
+                assert_eq!(window_id, Some(4));
+                assert_eq!(pane_id, Some(8));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn list_windows_tree_roundtrip() {
+        let req = encode_client(&ClientMsg::ListWindows {
+            session: Some("lrmux".into()),
+        });
+        match decode_client(&mut &req[..]).unwrap() {
+            ClientMsg::ListWindows { session } => {
+                assert_eq!(session.as_deref(), Some("lrmux"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let tree = ServerMsg::WindowTree {
+            sessions: vec![WindowTreeSession {
+                id: 1,
+                name: "lrmux".into(),
+                windows: vec![WindowTreeWindow {
+                    id: 4,
+                    index: 0,
+                    name: "zsh".into(),
+                    cols: 120,
+                    rows: 40,
+                    zoomed: false,
+                    activity: true,
+                    viewed: true,
+                    panes: vec![
+                        WindowTreePane {
+                            id: 7,
+                            index: 0,
+                            cols: 60,
+                            rows: 40,
+                            active: true,
+                            exited: false,
+                            command: "zsh".into(),
+                        },
+                        WindowTreePane {
+                            id: 8,
+                            index: 1,
+                            cols: 60,
+                            rows: 40,
+                            active: false,
+                            exited: false,
+                            command: "vim".into(),
+                        },
+                    ],
+                }],
+            }],
+        };
+        match decode_server(&mut &encode_server(&tree)[..]).unwrap() {
+            ServerMsg::WindowTree { sessions } => {
+                assert_eq!(sessions.len(), 1);
+                assert_eq!(sessions[0].windows[0].id, 4);
+                assert_eq!(sessions[0].windows[0].panes.len(), 2);
+                assert_eq!(sessions[0].windows[0].panes[1].command, "vim");
+                assert_eq!(sessions[0].windows[0].panes[1].id, 8);
             }
             other => panic!("unexpected {other:?}"),
         }

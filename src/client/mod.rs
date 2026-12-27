@@ -139,11 +139,14 @@ pub fn terminal_env_overlay() -> Vec<(String, String)> {
 /// Capture a pane's contents from a server. `tcp` overrides the local
 /// Unix socket lookup of `server`. `window: None` captures the client's
 /// active window (index 0 for this transient connection).
+#[allow(clippy::too_many_arguments)]
 pub fn capture_pane(
     server: &str,
     tcp: Option<&str>,
     session: Option<String>,
     window: Option<u8>,
+    window_id: Option<u32>,
+    pane_id: Option<u32>,
     format: u8,
     colors: bool,
     opts: crate::cmd::CaptureOpts,
@@ -177,7 +180,17 @@ pub fn capture_pane(
             std::time::Duration::from_secs(5),
             |r| proto::decode_server(r),
         )? {
-            ServerMsg::IdentifyAck { .. } => break,
+            ServerMsg::IdentifyAck { proto, .. } => {
+                if (window_id.is_some() || pane_id.is_some()) && proto < proto::PROTO_PANE_IDS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "server protocol {proto} cannot resolve @window or %pane ids; restart the lrmux server"
+                        ),
+                    ));
+                }
+                break;
+            }
             ServerMsg::Error { msg } => {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
             }
@@ -203,6 +216,8 @@ pub fn capture_pane(
                 crate::server::CaptureHistory::Visible => 0,
             },
             include_headers: opts.include_headers,
+            window_id,
+            pane_id,
         }),
     )?;
     loop {
@@ -1952,6 +1967,7 @@ pub fn run(
                         ServerMsg::Pong => {
                             // Liveness recorded via keepalive.note_rx below.
                         }
+                        ServerMsg::WindowTree { .. } => {}
                     }
                 }
                 // GridUpdate/Snapshot carry the child's mouse flags — keep

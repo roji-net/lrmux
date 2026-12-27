@@ -23,6 +23,7 @@ impl Target {
     /// Parse without probing live servers. Two-part forms are always
     /// `session:window`. Three-part forms are `server:session:window`.
     /// A bare number is a window index (tmux convention).
+    /// `@N` is a stable window id and `%N` is a stable pane id.
     pub fn parse(s: &str) -> Self {
         Self::parse_with(s, |_| false)
     }
@@ -37,7 +38,7 @@ impl Target {
         let parts: Vec<&str> = s.split(':').collect();
         match parts.as_slice() {
             [a] => {
-                if a.chars().all(|c| c.is_ascii_digit()) {
+                if is_window_token(a) {
                     Self {
                         window: Some((*a).to_string()),
                         ..Self::default()
@@ -55,8 +56,7 @@ impl Target {
                 }
             }
             [a, b] => {
-                let b_is_index =
-                    !b.is_empty() && (b.chars().all(|c| c.is_ascii_digit()) || b.starts_with('@'));
+                let b_is_index = is_window_token(b);
                 if a.is_empty() {
                     // ":N" → window in current session
                     Self {
@@ -93,6 +93,18 @@ impl Target {
             [] => Self::default(),
         }
     }
+}
+
+/// Window index (`N`), stable window id (`@N`), or stable pane id (`%N`).
+fn is_window_token(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let rest = s.strip_prefix('@').or_else(|| s.strip_prefix('%'));
+    matches!(rest, Some(id) if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Pick the server for a CLI command that takes `-s` / a target with an
@@ -504,8 +516,11 @@ with [peers] directory = true.",
         body: "\
 -s, --server <server|host:port>  Server (required when several are running\n\
                                  and you are not inside a pane)\n\
--t, --target <target>   session, session:N, server:session, or\n\
-                        server:session:N (bare N = window index)\n\
+-t, --target <target>   session, session:N, session:@id, session:%pane,\n\
+                        @id, %pane, server:session, or server:session:N.\n\
+                        Prefer @window / %pane from `lrmux lsw` — those ids\n\
+                        stay put when tabs close. session:N is a position\n\
+                        and renumbers. Do not use the iTerm tab number.\n\
 -q, --quiet             Suppress stderr\n\
 \n\
 Special keys: C-c, C-a, F1-F12, Enter, Tab, Escape, Space, BS,\n\
@@ -522,7 +537,8 @@ To type a command and press Enter, pass Enter as its own argument:\n\
         summary: "Send a synthetic mouse/focus event to a pane",
         usage: "    lrmux send-event -t <target> <event> [<x> <y>] [options]",
         body: "\
--t, --target <target>   Pane to write\n\
+-t, --target <target>   Pane to write: %pane, @window, session:N,\n\
+                        or session:%pane. Prefer ids from `lrmux lsw`.\n\
 <x> <y>                 1-based cell position (default: pane cursor)\n\
 \n\
 Events:\n\
@@ -554,9 +570,12 @@ lrmux capture-pane [-s <server|host:port>] -t <target> [-p] [-c|--colors]\n    \
 -s, --server <server|host:port>  Server to query (name or TCP address).\n\
                                  With several servers and no -s / nested\n\
                                  $LRMUX_SERVER, the command errors (ambiguous).\n\
--t, --target <target>          Target pane: N, session, session:N,\n\
-                               server:session or server:session:N\n\
-                               (positional target also accepted)\n\
+-t, --target <target>          Target pane: %pane, @window, N, session,\n\
+                               session:N, session:@id, session:%pane,\n\
+                               server:session or server:session:N.\n\
+                               Prefer @id / %pane from `lrmux lsw`.\n\
+                               session:N is a position and changes when\n\
+                               tabs close. Split panes are addressed by %id.\n\
 -p, --print                    Print to stdout\n\
 -c, --colors                   Include cell styles\n\
 -S <start>, -E <end>           History line range (tmux-compatible).\n\
@@ -583,9 +602,21 @@ lrmux capture-pane [-s <server|host:port>] -t <target> [-p] [-c|--colors]\n    \
     CommandSpec {
         name: "list-windows",
         aliases: &["lsw", "lswindow"],
-        summary: "List windows in a session",
-        usage: "    lrmux list-windows -t <session>",
-        body: "-t, --target <session>   Session whose windows to list\n\nNot yet implemented.",
+        summary: "List sessions, windows, and panes with stable ids",
+        usage: "    lrmux list-windows [-s <server>] [-t <session|@window|%pane>]",
+        body: "\
+-s, --server <server|host:port>  Server to query\n\
+-t, --target <target>            Session name or $id. @window / %pane\n\
+                                 lists the session that contains it.\n\
+                                 With no -t, lists every session.\n\
+\n\
+Prints an ordered tree: session $id and name, each window's stable\n\
+@id, current position, visible name, and size, then every pane with\n\
+its stable %id, size, and foreground command. Split panes are included.\n\
+\n\
+Agents should keep @id and %id. The position column is only the current\n\
+order and changes when a tab closes. Pass those ids to capture-pane,\n\
+send-keys, and send-event.",
     },
     CommandSpec {
         name: "list-servers",
@@ -1463,6 +1494,22 @@ mod tests {
         assert_eq!(t.session, None);
         assert_eq!(t.window.as_deref(), Some("1"));
 
+        let t = Target::parse("@63");
+        assert_eq!(t.session, None);
+        assert_eq!(t.window.as_deref(), Some("@63"));
+
+        let t = Target::parse("%62");
+        assert_eq!(t.session, None);
+        assert_eq!(t.window.as_deref(), Some("%62"));
+
+        let t = Target::parse("sess:@4");
+        assert_eq!(t.session.as_deref(), Some("sess"));
+        assert_eq!(t.window.as_deref(), Some("@4"));
+
+        let t = Target::parse("sess:%8");
+        assert_eq!(t.session.as_deref(), Some("sess"));
+        assert_eq!(t.window.as_deref(), Some("%8"));
+
         let t = Target::parse("sess:2");
         assert_eq!(t.server, None);
         assert_eq!(t.session.as_deref(), Some("sess"));
@@ -1489,6 +1536,11 @@ mod tests {
         assert_eq!(t.server, None);
         assert_eq!(t.session.as_deref(), Some("rabbitmq"));
         assert_eq!(t.window.as_deref(), Some("1"));
+
+        let t = Target::parse_with("rabbitmq:%8", exists);
+        assert_eq!(t.server, None);
+        assert_eq!(t.session.as_deref(), Some("rabbitmq"));
+        assert_eq!(t.window.as_deref(), Some("%8"));
 
         let t = Target::parse_with("rabbitmq", exists);
         assert_eq!(t.server.as_deref(), Some("rabbitmq"));
