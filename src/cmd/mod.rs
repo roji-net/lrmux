@@ -24,6 +24,7 @@ impl Target {
     /// `session:window`. Three-part forms are `server:session:window`.
     /// A bare number is a window index (tmux convention).
     /// `@N` is a stable window id and `%N` is a stable pane id.
+    /// `+N` / `-N` is a relative pane offset from the caller's pane.
     pub fn parse(s: &str) -> Self {
         Self::parse_with(s, |_| false)
     }
@@ -95,7 +96,8 @@ impl Target {
     }
 }
 
-/// Window index (`N`), stable window id (`@N`), or stable pane id (`%N`).
+/// Window index (`N`), stable window id (`@N`), stable pane id (`%N`),
+/// or a relative pane offset (`+N` / `-N`).
 fn is_window_token(s: &str) -> bool {
     if s.is_empty() {
         return false;
@@ -103,8 +105,32 @@ fn is_window_token(s: &str) -> bool {
     if s.chars().all(|c| c.is_ascii_digit()) {
         return true;
     }
+    if relative_pane_offset(s).is_some() {
+        return true;
+    }
     let rest = s.strip_prefix('@').or_else(|| s.strip_prefix('%'));
     matches!(rest, Some(id) if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Flag values normally cannot start with `-`. Relative pane targets
+/// such as `-1` are the exception, so `capture-pane -t -1` works.
+fn is_flag_value(s: &str) -> bool {
+    !s.starts_with('-') || relative_pane_offset(s).is_some()
+}
+
+/// `+N` / `-N` pane offset. `+0` and `-0` parse so the CLI can reject
+/// them instead of treating the token as a session name.
+pub fn relative_pane_offset(s: &str) -> Option<i32> {
+    let (neg, digits) = if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (true, s.strip_prefix('-')?)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i32 = digits.parse().ok()?;
+    Some(if neg { -n } else { n })
 }
 
 /// Pick the server for a CLI command that takes `-s` / a target with an
@@ -332,7 +358,7 @@ pub fn parse_flags(args: &[String]) -> ParsedCmd {
                         | "ctrl"
                 ) {
                     cmd.flags.insert(rest.to_string(), String::new());
-                } else if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                } else if i + 1 < args.len() && is_flag_value(&args[i + 1]) {
                     cmd.flags.insert(rest.to_string(), args[i + 1].clone());
                     i += 1;
                 } else {
@@ -352,7 +378,7 @@ pub fn parse_flags(args: &[String]) -> ParsedCmd {
                 // Known boolean short flags: d, p, q, P, H (capture headers)
                 if matches!(flag_part, "d" | "p" | "q" | "P" | "H") {
                     cmd.flags.insert(flag_part.to_string(), String::new());
-                } else if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                } else if i + 1 < args.len() && is_flag_value(&args[i + 1]) {
                     cmd.flags.insert(flag_part.to_string(), args[i + 1].clone());
                     i += 1;
                 } else {
@@ -517,10 +543,13 @@ with [peers] directory = true.",
 -s, --server <server|host:port>  Server (required when several are running\n\
                                  and you are not inside a pane)\n\
 -t, --target <target>   session, session:N, session:@id, session:%pane,\n\
-                        @id, %pane, server:session, or server:session:N.\n\
-                        Prefer @window / %pane from `lrmux lsw` — those ids\n\
-                        stay put when tabs close. session:N is a position\n\
-                        and renumbers. Do not use the iTerm tab number.\n\
+                        @id, %pane, +1, -1, server:session, or\n\
+                        server:session:N. Prefer @window / %pane from\n\
+                        `lrmux lsw` — those ids stay put when tabs close.\n\
+                        session:N is a position and renumbers. Do not use\n\
+                        the iTerm tab number. +1 / -1 are the next /\n\
+                        previous pane in `lrmux lsw` order from the\n\
+                        caller's pane ($TMUX_PANE); they error at the ends.\n\
 -q, --quiet             Suppress stderr\n\
 \n\
 Special keys: C-c, C-a, F1-F12, Enter, Tab, Escape, Space, BS,\n\
@@ -538,7 +567,8 @@ To type a command and press Enter, pass Enter as its own argument:\n\
         usage: "    lrmux send-event -t <target> <event> [<x> <y>] [options]",
         body: "\
 -t, --target <target>   Pane to write: %pane, @window, session:N,\n\
-                        or session:%pane. Prefer ids from `lrmux lsw`.\n\
+                        session:%pane, +1, or -1. Prefer ids from\n\
+                        `lrmux lsw`. +1 / -1 step from the caller's pane.\n\
 <x> <y>                 1-based cell position (default: pane cursor)\n\
 \n\
 Events:\n\
@@ -572,10 +602,15 @@ lrmux capture-pane [-s <server|host:port>] -t <target> [-p] [-c|--colors]\n    \
                                  $LRMUX_SERVER, the command errors (ambiguous).\n\
 -t, --target <target>          Target pane: %pane, @window, N, session,\n\
                                session:N, session:@id, session:%pane,\n\
-                               server:session or server:session:N.\n\
+                               +1, -1, server:session or server:session:N.\n\
                                Prefer @id / %pane from `lrmux lsw`.\n\
                                session:N is a position and changes when\n\
                                tabs close. Split panes are addressed by %id.\n\
+                               +1 / -1 are the next / previous pane in\n\
+                               `lrmux lsw` order from $TMUX_PANE. An\n\
+                               unsplit next tab is +1; inside a split,\n\
+                               +1 is the next pane, then the next window.\n\
+                               Ends error; there is no wrap.\n\
 -p, --print                    Print to stdout\n\
 -c, --colors                   Include cell styles\n\
 -S <start>, -E <end>           History line range (tmux-compatible).\n\
@@ -616,7 +651,8 @@ its stable %id, size, and foreground command. Split panes are included.\n\
 \n\
 Agents should keep @id and %id. The position column is only the current\n\
 order and changes when a tab closes. Pass those ids to capture-pane,\n\
-send-keys, and send-event.",
+send-keys, and send-event. From inside a pane, +1 / -1 step through\n\
+this same pane order.",
     },
     CommandSpec {
         name: "list-servers",
@@ -864,6 +900,8 @@ On `new-server`, `--tcp` is the listen address, not a connect target.\n    \
 TARGETS (-t):\n    \
 <session>             A session by name\n    \
 <session>:<window>    A window by index in a session\n    \
+@N / %N               Stable window or pane id from `lrmux lsw`\n    \
++1 / -1               Next / previous pane from the caller's pane\n    \
 :<window>             Window in the current session\n    \
 (empty)               Current session/window\n\
 \n\
@@ -1501,6 +1539,30 @@ mod tests {
         let t = Target::parse("%62");
         assert_eq!(t.session, None);
         assert_eq!(t.window.as_deref(), Some("%62"));
+
+        let t = Target::parse("+1");
+        assert_eq!(t.session, None);
+        assert_eq!(t.window.as_deref(), Some("+1"));
+
+        let t = Target::parse("-1");
+        assert_eq!(t.session, None);
+        assert_eq!(t.window.as_deref(), Some("-1"));
+
+        let t = Target::parse("sess:+2");
+        assert_eq!(t.session.as_deref(), Some("sess"));
+        assert_eq!(t.window.as_deref(), Some("+2"));
+
+        assert_eq!(relative_pane_offset("+1"), Some(1));
+        assert_eq!(relative_pane_offset("-3"), Some(-3));
+        assert_eq!(relative_pane_offset("+0"), Some(0));
+        assert_eq!(relative_pane_offset("+"), None);
+        assert_eq!(relative_pane_offset("1"), None);
+
+        let parsed = parse_flags(&["-t".into(), "-1".into(), "-p".into()]);
+        assert_eq!(parsed.get("t"), Some("-1"));
+        assert!(parsed.has("p"));
+        let parsed = parse_flags(&["--target".into(), "-2".into()]);
+        assert_eq!(parsed.get("target"), Some("-2"));
 
         let t = Target::parse("sess:@4");
         assert_eq!(t.session.as_deref(), Some("sess"));

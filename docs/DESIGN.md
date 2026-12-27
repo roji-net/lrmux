@@ -722,6 +722,11 @@ Commands that take `-s` / `-t` share one resolver:
 - `sess` — session on the resolved server
 - `sess:N` — tmux-style session:window-index
 - `sess:@N` / `sess:%N` — session plus a stable window or pane id
+- `+N` / `-N` — pane `N` steps after / before the caller's pane
+  (`$TMUX_PANE`), in `lrmux lsw` order within that session: window
+  order, then pane order. An unsplit next tab is `+1`. Inside a split
+  window, `+1` is the next pane, then the next window. Ends error;
+  there is no wrap. Outside a pane, a relative target errors.
 - `srv` — a bare running-server name (first session)
 - `srv:sess` — when `srv` is a live local server and the second part is
   not a bare index
@@ -729,7 +734,9 @@ Commands that take `-s` / `-t` share one resolver:
 
 `lrmux list-windows` / `lsw` prints the ordered tree with these ids and
 the visible window name plus each pane's foreground command. Agents
-should keep `@N` and `%N`. A missing stable id is an error.
+should keep `@N` and `%N`. A missing stable id is an error. From inside
+a pane, `capture-pane -t +1` and `send-keys -t -1` address the neighbor
+without listing windows first.
 
 Inside a pane, omitted session defaults to `$LRMUX_SESSION` (`$id`).
 Lookups that miss return an error with available names and a "did you
