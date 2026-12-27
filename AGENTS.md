@@ -10,7 +10,7 @@ cargo build --release    # release build (LTO enabled)
 cargo fmt                # format code
 cargo fmt --check        # check formatting without modifying
 cargo clippy             # lint
-cargo clippy -- -D warnings  # lint, treat warnings as errors
+cargo clippy --all-targets -- -D warnings  # lint, treat warnings as errors
 cargo test               # run tests
 ```
 

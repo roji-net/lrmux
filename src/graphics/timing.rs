@@ -149,8 +149,8 @@ fn chrono_like_now() -> String {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     // Local wall clock via libc localtime_r for readable logs.
-    // Use `time_t` (i32 on musl i686 / iSH, i64 elsewhere) — not a hard i64.
-    let secs = ok.as_secs() as libc::time_t;
+    // Match the linked libc `time_t` (i32 on musl i686 / iSH, i64 elsewhere).
+    let secs = crate::compat::unix_secs_as_time_t(ok.as_secs());
     let mut t: libc::tm = unsafe { std::mem::zeroed() };
     unsafe {
         libc::localtime_r(&secs, &mut t);

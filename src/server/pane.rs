@@ -1570,6 +1570,146 @@ fn strip_kitty_placeholder_unicode(buf: &mut Vec<u8>) {
     *buf = out.into_bytes();
 }
 
+/// Prepend our `tmux` shim to PATH inside `$SHELL -ci <command>` so macOS
+/// `path_helper` / interactive rc cannot put Homebrew's real `tmux` first.
+/// Real tmux against an lrmux `$TMUX` socket prints `server exited unexpectedly`.
+fn wrap_tmux_compat_command(command: &str) -> String {
+    if !crate::config::tmux_compat() {
+        return command.to_string();
+    }
+    let Some(bin) = ensure_tmux_shim() else {
+        return command.to_string();
+    };
+    format!(
+        "export PATH='{}:'\"${{PATH:-/usr/bin:/bin}}\"; \
+         hash -r 2>/dev/null; \
+         unalias tmux 2>/dev/null; \
+         unset -f tmux 2>/dev/null; \
+         {command}",
+        bin.display()
+    )
+}
+
+/// Extra env exported to pane children in tmux-compat mode
+/// (`[behavior] tmux_compat` / `--tmux-compat`): `TMUX` carries
+/// `<socket>,<server pid>,<session id>` (same shape as tmux),
+/// `TMUX_PANE` is the `%N` pane id, and `TERM_PROGRAM`/`TERM_PROGRAM_VERSION`
+/// identify the mux as tmux — as real tmux does — so apps that detect a
+/// multiplexer env see a consistent picture.
+fn tmux_compat_env(session_id: u32, pane_id: u32) -> Vec<(String, String)> {
+    if !crate::config::tmux_compat() {
+        return Vec::new();
+    }
+    let sock = crate::ipc::socket_path(crate::server::server_name());
+    let mut env = tmux_env_pairs(
+        &sock.display().to_string(),
+        std::process::id(),
+        session_id,
+        pane_id,
+    );
+    if let Some(bin) = ensure_tmux_shim() {
+        // PATH prepend is best-effort: interactive shell init files
+        // (path_helper, user rc) may reorder it. `LRMUX_TMUX` and
+        // `TMUX_BIN` are the reliable handles — absolute paths to the
+        // shim binary that survive any shell init.
+        let shim = bin.join("tmux").display().to_string();
+        env.push(("LRMUX_TMUX".into(), shim.clone()));
+        env.push(("TMUX_BIN".into(), shim));
+        let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        if !path.split(':').any(|d| d == bin.to_string_lossy()) {
+            env.push(("PATH".into(), format!("{}:{path}", bin.display())));
+        }
+    }
+    env
+}
+
+/// Directory holding the `tmux` compatibility shim
+/// (`<socket dir>/bin`, created lazily). In tmux-compat mode it is
+/// prepended to pane children's PATH so tools that shell out to `tmux`
+// reach this binary's tmux-subset command mode (see argv[0] check in
+/// `main`). Returns None if the shim could not be installed.
+fn ensure_tmux_shim() -> Option<PathBuf> {
+    static SHIM_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    SHIM_DIR
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let sock = crate::ipc::socket_path(crate::server::server_name());
+            let dir = sock.parent()?.join("bin");
+            std::fs::create_dir_all(&dir).ok()?;
+            let link = dir.join("tmux");
+            // Refresh the link if it is missing or points elsewhere
+            // (e.g. a different lrmux binary after a rebuild).
+            let stale = match std::fs::read_link(&link) {
+                Ok(target) => target != exe,
+                Err(_) => true,
+            };
+            if stale {
+                let _ = std::fs::remove_file(&link);
+                std::os::unix::fs::symlink(&exe, &link).ok()?;
+            }
+            Some(dir)
+        })
+        .clone()
+}
+
+fn tmux_env_pairs(
+    socket: &str,
+    server_pid: u32,
+    session_id: u32,
+    pane_id: u32,
+) -> Vec<(String, String)> {
+    vec![
+        ("TMUX".into(), format!("{socket},{server_pid},{session_id}")),
+        ("TMUX_PANE".into(), format!("%{pane_id}")),
+        // Real tmux panes also see TERM_PROGRAM=tmux; apps that detect
+        // a multiplexer key off it (or off TERM), not just $TMUX.
+        ("TERM_PROGRAM".into(), "tmux".into()),
+        (
+            "TERM_PROGRAM_VERSION".into(),
+            crate::client::tmux_shim::TMUX_VERSION.into(),
+        ),
+    ]
+}
+
+/// Keep the latest blob `Transmit` per image id; preserve deletes and
+/// placement-only events in relative order.
+fn coalesce_graphics_events(
+    events: Vec<crate::graphics::GraphicsEvent>,
+) -> Vec<crate::graphics::GraphicsEvent> {
+    use crate::graphics::GraphicsEvent;
+    use std::collections::HashSet;
+    let mut seen_blobs = HashSet::new();
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events.into_iter().rev() {
+        match &ev {
+            GraphicsEvent::Transmit { image_id, data, .. } if !data.is_empty() => {
+                if seen_blobs.insert(*image_id) {
+                    out.push(ev);
+                } else {
+                    crate::graphics::timing::record_drop(
+                        "server",
+                        *image_id,
+                        data.len(),
+                        "coalesce",
+                    );
+                }
+            }
+            _ => out.push(ev),
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Open this pane's byte-trace file (`LRMUX_TRACE`), or None when
+/// tracing is disabled.
+fn open_pane_trace(pane_id: u32) -> Option<std::fs::File> {
+    // Namespace by server name: every server shares the same logs dir,
+    // so a bare pane-%N.trace would be overwritten by each server.
+    let server = crate::server::server_name();
+    crate::log::open_trace(&format!("pane-{server}-%{pane_id}.trace"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1980,144 +2120,4 @@ mod tests {
             GraphicsEvent::Transmit { image_id: 2, .. }
         ));
     }
-}
-
-/// Prepend our `tmux` shim to PATH inside `$SHELL -ci <command>` so macOS
-/// `path_helper` / interactive rc cannot put Homebrew's real `tmux` first.
-/// Real tmux against an lrmux `$TMUX` socket prints `server exited unexpectedly`.
-fn wrap_tmux_compat_command(command: &str) -> String {
-    if !crate::config::tmux_compat() {
-        return command.to_string();
-    }
-    let Some(bin) = ensure_tmux_shim() else {
-        return command.to_string();
-    };
-    format!(
-        "export PATH='{}:'\"${{PATH:-/usr/bin:/bin}}\"; \
-         hash -r 2>/dev/null; \
-         unalias tmux 2>/dev/null; \
-         unset -f tmux 2>/dev/null; \
-         {command}",
-        bin.display()
-    )
-}
-
-/// Extra env exported to pane children in tmux-compat mode
-/// (`[behavior] tmux_compat` / `--tmux-compat`): `TMUX` carries
-/// `<socket>,<server pid>,<session id>` (same shape as tmux),
-/// `TMUX_PANE` is the `%N` pane id, and `TERM_PROGRAM`/`TERM_PROGRAM_VERSION`
-/// identify the mux as tmux — as real tmux does — so apps that detect a
-/// multiplexer env see a consistent picture.
-fn tmux_compat_env(session_id: u32, pane_id: u32) -> Vec<(String, String)> {
-    if !crate::config::tmux_compat() {
-        return Vec::new();
-    }
-    let sock = crate::ipc::socket_path(crate::server::server_name());
-    let mut env = tmux_env_pairs(
-        &sock.display().to_string(),
-        std::process::id(),
-        session_id,
-        pane_id,
-    );
-    if let Some(bin) = ensure_tmux_shim() {
-        // PATH prepend is best-effort: interactive shell init files
-        // (path_helper, user rc) may reorder it. `LRMUX_TMUX` and
-        // `TMUX_BIN` are the reliable handles — absolute paths to the
-        // shim binary that survive any shell init.
-        let shim = bin.join("tmux").display().to_string();
-        env.push(("LRMUX_TMUX".into(), shim.clone()));
-        env.push(("TMUX_BIN".into(), shim));
-        let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-        if !path.split(':').any(|d| d == bin.to_string_lossy()) {
-            env.push(("PATH".into(), format!("{}:{path}", bin.display())));
-        }
-    }
-    env
-}
-
-/// Directory holding the `tmux` compatibility shim
-/// (`<socket dir>/bin`, created lazily). In tmux-compat mode it is
-/// prepended to pane children's PATH so tools that shell out to `tmux`
-// reach this binary's tmux-subset command mode (see argv[0] check in
-/// `main`). Returns None if the shim could not be installed.
-fn ensure_tmux_shim() -> Option<PathBuf> {
-    static SHIM_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    SHIM_DIR
-        .get_or_init(|| {
-            let exe = std::env::current_exe().ok()?;
-            let sock = crate::ipc::socket_path(crate::server::server_name());
-            let dir = sock.parent()?.join("bin");
-            std::fs::create_dir_all(&dir).ok()?;
-            let link = dir.join("tmux");
-            // Refresh the link if it is missing or points elsewhere
-            // (e.g. a different lrmux binary after a rebuild).
-            let stale = match std::fs::read_link(&link) {
-                Ok(target) => target != exe,
-                Err(_) => true,
-            };
-            if stale {
-                let _ = std::fs::remove_file(&link);
-                std::os::unix::fs::symlink(&exe, &link).ok()?;
-            }
-            Some(dir)
-        })
-        .clone()
-}
-
-fn tmux_env_pairs(
-    socket: &str,
-    server_pid: u32,
-    session_id: u32,
-    pane_id: u32,
-) -> Vec<(String, String)> {
-    vec![
-        ("TMUX".into(), format!("{socket},{server_pid},{session_id}")),
-        ("TMUX_PANE".into(), format!("%{pane_id}")),
-        // Real tmux panes also see TERM_PROGRAM=tmux; apps that detect
-        // a multiplexer key off it (or off TERM), not just $TMUX.
-        ("TERM_PROGRAM".into(), "tmux".into()),
-        (
-            "TERM_PROGRAM_VERSION".into(),
-            crate::client::tmux_shim::TMUX_VERSION.into(),
-        ),
-    ]
-}
-
-/// Keep the latest blob `Transmit` per image id; preserve deletes and
-/// placement-only events in relative order.
-fn coalesce_graphics_events(
-    events: Vec<crate::graphics::GraphicsEvent>,
-) -> Vec<crate::graphics::GraphicsEvent> {
-    use crate::graphics::GraphicsEvent;
-    use std::collections::HashSet;
-    let mut seen_blobs = HashSet::new();
-    let mut out = Vec::with_capacity(events.len());
-    for ev in events.into_iter().rev() {
-        match &ev {
-            GraphicsEvent::Transmit { image_id, data, .. } if !data.is_empty() => {
-                if seen_blobs.insert(*image_id) {
-                    out.push(ev);
-                } else {
-                    crate::graphics::timing::record_drop(
-                        "server",
-                        *image_id,
-                        data.len(),
-                        "coalesce",
-                    );
-                }
-            }
-            _ => out.push(ev),
-        }
-    }
-    out.reverse();
-    out
-}
-
-/// Open this pane's byte-trace file (`LRMUX_TRACE`), or None when
-/// tracing is disabled.
-fn open_pane_trace(pane_id: u32) -> Option<std::fs::File> {
-    // Namespace by server name: every server shares the same logs dir,
-    // so a bare pane-%N.trace would be overwritten by each server.
-    let server = crate::server::server_name();
-    crate::log::open_trace(&format!("pane-{server}-%{pane_id}.trace"))
 }

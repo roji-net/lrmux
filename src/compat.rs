@@ -30,6 +30,17 @@ fn short_host(h: &str) -> String {
     h.split('.').next().unwrap_or(h).to_string()
 }
 
+/// Seconds since the Unix epoch as the platform `time_t`.
+///
+/// `localtime_r` takes this alias. On 32-bit musl, libc still types it as
+/// `c_long` and marks the alias deprecated until the musl 1.2 switch to a
+/// 64-bit `time_t`. Casting through the current alias keeps the call ABI
+/// matched to the linked C library.
+#[allow(deprecated)]
+pub fn unix_secs_as_time_t(secs: u64) -> libc::time_t {
+    secs as libc::time_t
+}
+
 /// Block for approximately `dur`.
 ///
 /// Uses `poll(nfds=0)` instead of `clock_nanosleep` / `nanosleep`. On iSH

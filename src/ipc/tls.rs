@@ -143,9 +143,20 @@ fn generate_self_signed(cert_path: &Path, key_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Ring-backed rustls provider.
+///
+/// rustls 0.23.48 deprecated `crypto::ring::default_provider` because ring
+/// has no post-quantum key exchange. lrmux keeps ring: it builds on macOS,
+/// Linux, and i686 musl (iSH), where the aws-lc-rs provider is a poor fit.
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+}
+
 /// Load PEM cert + key into a rustls ServerConfig.
 pub fn load_server_config(cert_path: &Path, key_path: &Path) -> io::Result<Arc<ServerConfig>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let provider = ring_provider();
+    let _ = provider.clone().install_default();
     let cert_pem = fs::read(cert_path)?;
     let key_pem = fs::read(key_path)?;
     let certs = rustls_pemfile::certs(&mut &cert_pem[..])
@@ -154,7 +165,9 @@ pub fn load_server_config(cert_path: &Path, key_path: &Path) -> io::Result<Arc<S
     let key = rustls_pemfile::private_key(&mut &key_pem[..])
         .map_err(|e| io::Error::other(format!("parse key: {e}")))?
         .ok_or_else(|| io::Error::other("no private key in PEM"))?;
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::other(format!("tls server versions: {e}")))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| io::Error::other(format!("tls server config: {e}")))?;
@@ -194,13 +207,16 @@ pub fn insecure_client_config() -> Arc<ClientConfig> {
             Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider()
+            ring_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }
     }
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let config = ClientConfig::builder()
+    let provider = ring_provider();
+    let _ = provider.clone().install_default();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerifier))
         .with_no_client_auth();

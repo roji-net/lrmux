@@ -782,7 +782,7 @@ secrets. Share or retain them accordingly.
 ### Phase 0 — Bootstrap (foundation)
 
 - `cargo init`, workspace setup.
-- CI: `cargo fmt --check`, `cargo clippy`, `cargo test`.
+- CI: `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`.
 - `AGENTS.md` with build/test commands and project conventions.
 - Module skeleton with stubs (per §5.7).
 

@@ -1,6 +1,6 @@
 [package]
 name = "lrmux"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "A modern, fast, minimal-dependency terminal multiplexer"
 license = "MIT"
@@ -11,17 +11,17 @@ keywords = ["terminal", "multiplexer", "tmux", "byobu"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
-nix = { version = "0.31", features = ["term", "process", "event", "fs", "user"] }
+nix = { version = "0.32", features = ["term", "process", "event", "fs", "user"] }
 libc = "0.2"
 vte = "0.15"
-toml = { version = "1.1", features = ["parse", "display"] }
+toml = { version = "1.2", features = ["parse", "display"] }
 serde = { version = "1", features = ["derive"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 rcgen = "0.14"
 sha2 = "0.11"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1.2.0", default-features = false, features = ["rust_backend"] }
 png = "0.18.1"
 jpeg-encoder = "0.7.1"
 
