@@ -196,8 +196,11 @@ enum CliAction {
     ListPeers(Option<String>),
     /// `list-sessions [server]`: list sessions (all servers, or one).
     ListSessions(Option<String>),
-    /// `list-windows -t <target>`: list windows in a session.
-    ListWindows(Option<String>),
+    /// `list-windows [-s server] [-t target]`: list sessions, windows, and panes.
+    ListWindows {
+        server: Option<String>,
+        target: Option<String>,
+    },
     /// `kill-server -t <name>`: kill a named server.
     KillServer(String),
     /// `new-window -s <server> -t <target> -n <name> -c <cwd> [-- <cmd>]`
@@ -425,14 +428,23 @@ fn parse_args() -> CliAction {
             }
             CliAction::ListSessions(server)
         }
-        Some("list-windows") | Some("lsw") => {
+        Some("list-windows") | Some("lsw") | Some("lswindow") => {
             let parsed = cmd::parse_flags(subcmd_args);
-            CliAction::ListWindows(
-                parsed
+            let server = parsed
+                .get("s")
+                .or_else(|| parsed.get("server"))
+                .map(|s| s.to_string());
+            if let Some(ref name) = server {
+                note_tcp_server(name);
+            }
+            CliAction::ListWindows {
+                server,
+                target: parsed
                     .get("t")
                     .or_else(|| parsed.get("target"))
-                    .map(|s| s.to_string()),
-            )
+                    .map(|s| s.to_string())
+                    .or_else(|| parsed.positional.first().cloned()),
+            }
         }
         Some("kill-server") => {
             let parsed = cmd::parse_flags(subcmd_args);
@@ -1288,10 +1300,8 @@ fn run() -> io::Result<()> {
         CliAction::ListServers => list_servers(),
         CliAction::ListPeers(server) => list_peers(server.as_deref()),
         CliAction::ListSessions(server) => list_sessions(server.as_deref()),
-        CliAction::ListWindows(_target) => {
-            // TODO: implement list-windows
-            eprintln!("lrmux: list-windows not yet implemented");
-            Ok(())
+        CliAction::ListWindows { server, target } => {
+            list_windows(server.as_deref(), target.as_deref())
         }
         CliAction::KillServer(name) => kill_server(&name),
         CliAction::NewWindow {
@@ -1778,6 +1788,79 @@ fn list_peers(server: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
+/// List sessions, windows, and split panes with the stable ids agents
+/// should keep (`$session`, `@window`, `%pane`) and the names on screen.
+fn list_windows(server_flag: Option<&str>, raw_target: Option<&str>) -> io::Result<()> {
+    let target = parse_cli_target(raw_target);
+    let server = resolve_cli_server(server_flag, target.server.as_deref())?;
+    if target
+        .window
+        .as_deref()
+        .is_some_and(|w| cmd::relative_pane_offset(w).is_some())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "list-windows does not take a relative target; run `lrmux lsw`",
+        ));
+    }
+    let filter = list_windows_filter(&target);
+    let tree = fetch_window_tree(&server, filter)?;
+    if tree.is_empty() {
+        eprintln!("(no windows)");
+        return Ok(());
+    }
+    print!("{}", format_window_tree(&tree));
+    Ok(())
+}
+
+/// `-t` filter for list-windows: session name, or a bare `@window` / `%pane`.
+fn list_windows_filter(target: &cmd::Target) -> Option<String> {
+    if let Some(window) = target.window.as_deref()
+        && (window.starts_with('@') || window.starts_with('%'))
+        && target.session.is_none()
+    {
+        return Some(window.to_string());
+    }
+    target.session.clone()
+}
+
+fn format_window_tree(sessions: &[proto::WindowTreeSession]) -> String {
+    let mut out = String::new();
+    for session in sessions {
+        out.push_str(&format!("${}  {}\n", session.id, session.name));
+        for window in &session.windows {
+            let mut flags = String::new();
+            if window.viewed {
+                flags.push_str("  viewed");
+            }
+            if window.zoomed {
+                flags.push_str("  zoom");
+            }
+            if window.activity {
+                flags.push_str("  ●");
+            }
+            out.push_str(&format!(
+                "  @{}  pos {}  {}  {}x{}{}\n",
+                window.id, window.index, window.name, window.cols, window.rows, flags
+            ));
+            for pane in &window.panes {
+                let cmd = if pane.command.is_empty() {
+                    "-"
+                } else {
+                    pane.command.as_str()
+                };
+                let active = if pane.active { "  active" } else { "" };
+                let exited = if pane.exited { "  exited" } else { "" };
+                out.push_str(&format!(
+                    "    %{}  {}  {}x{}{}{}\n",
+                    pane.id, cmd, pane.cols, pane.rows, active, exited
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// List sessions. With a server argument, list that server's sessions as
 /// `session @ <address>`. Without one, list sessions across all running
 /// servers (local + LAN) using the shared inventory.
@@ -2087,19 +2170,219 @@ fn local_server_exists(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', ':']) && ipc::server_exists(&ipc::socket_path(name))
 }
 
-/// Parse a window index from a target component (`N` or `@N`).
-fn parse_window_index(window: &Option<String>) -> io::Result<Option<u8>> {
-    match window {
-        None => Ok(None),
-        Some(w) => {
-            let w = w.strip_prefix('@').unwrap_or(w);
-            w.parse::<u8>().map(Some).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid window target '{w}' — use a window index (e.g. -t session:0)"),
-                )
-            })
+/// Parsed CLI pane target. Positional `N` stays an index. `@N` and `%N`
+/// are stable ids and must not be rewritten as indexes.
+struct CliPaneTarget {
+    session: Option<String>,
+    window: Option<u8>,
+    window_id: Option<u32>,
+    pane_id: Option<u32>,
+}
+
+impl CliPaneTarget {
+    fn wants_stable_id(&self) -> bool {
+        self.window_id.is_some() || self.pane_id.is_some()
+    }
+}
+
+/// Fetch the ordered window tree used by `lrmux lsw` and by `+1` / `-1`.
+fn fetch_window_tree(
+    server: &str,
+    session: Option<String>,
+) -> io::Result<Vec<proto::WindowTreeSession>> {
+    let mut stream = connect_to_server(server)?;
+    let proto = identify_cli(&mut stream)?;
+    if proto < proto::PROTO_PANE_IDS {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("server protocol {proto} has no list-windows tree; restart the lrmux server"),
+        ));
+    }
+    proto::send(
+        &mut stream,
+        &proto::encode_client(&ClientMsg::ListWindows { session }),
+    )?;
+    match ipc::stream::decode_with_deadline(&mut stream, Duration::from_secs(3), |r| {
+        proto::decode_server(r)
+    })? {
+        ServerMsg::WindowTree { sessions } => Ok(sessions),
+        ServerMsg::Error { msg } => Err(io::Error::other(msg)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected WindowTree",
+        )),
+    }
+}
+
+/// Caller's pane from `$TMUX_PANE` (`%7` or `7`).
+fn caller_pane_id() -> io::Result<u32> {
+    let raw = std::env::var("TMUX_PANE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "relative target needs a current pane ($TMUX_PANE); run this inside lrmux or pass %id from `lrmux lsw`",
+            )
+        })?;
+    let digits = raw.strip_prefix('%').unwrap_or(raw.as_str());
+    digits.parse::<u32>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid $TMUX_PANE '{raw}'"),
+        )
+    })
+}
+
+fn session_matches(session: &proto::WindowTreeSession, spec: &str) -> bool {
+    session.name == spec || format!("${}", session.id) == spec
+}
+
+/// Step `offset` panes from `caller` in `lrmux lsw` order: window order,
+/// then pane order, within one session. Ends error; there is no wrap.
+fn neighbor_pane(
+    tree: &[proto::WindowTreeSession],
+    caller: u32,
+    session_hint: Option<&str>,
+    offset: i32,
+) -> io::Result<(String, u32)> {
+    if offset == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "relative target +0 / -0 is not a neighbor; use +1 or -1",
+        ));
+    }
+    let sessions: Vec<&proto::WindowTreeSession> = if let Some(spec) = session_hint {
+        let found: Vec<_> = tree.iter().filter(|s| session_matches(s, spec)).collect();
+        if found.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no session {spec}"),
+            ));
         }
+        found
+    } else {
+        tree.iter().collect()
+    };
+    let mut located = None;
+    for session in &sessions {
+        let panes: Vec<u32> = session
+            .windows
+            .iter()
+            .flat_map(|w| w.panes.iter().map(|p| p.id))
+            .collect();
+        if let Some(idx) = panes.iter().position(|&id| id == caller) {
+            located = Some((*session, panes, idx));
+            break;
+        }
+    }
+    let Some((session, panes, idx)) = located else {
+        let where_ = session_hint.unwrap_or("this server");
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("caller pane %{caller} is not in {where_}"),
+        ));
+    };
+    let next = idx as i32 + offset;
+    if next < 0 || next as usize >= panes.len() {
+        let dir = if offset > 0 { "after" } else { "before" };
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no pane {dir} %{caller} at offset {offset}"),
+        ));
+    }
+    Ok((format!("${}", session.id), panes[next as usize]))
+}
+
+/// Rewrite `+N` / `-N` to the neighbor's `%pane` using `$TMUX_PANE`.
+fn rewrite_relative_pane_target(server: &str, target: &mut cmd::Target) -> io::Result<()> {
+    let Some(raw) = target.window.as_deref() else {
+        return Ok(());
+    };
+    let Some(offset) = cmd::relative_pane_offset(raw) else {
+        return Ok(());
+    };
+    let caller = caller_pane_id()?;
+    let session_hint = target
+        .session
+        .clone()
+        .or_else(|| std::env::var("LRMUX_SESSION").ok());
+    let tree = fetch_window_tree(server, session_hint.clone())?;
+    let (session, pane) = neighbor_pane(&tree, caller, session_hint.as_deref(), offset)?;
+    target.session = Some(session);
+    target.window = Some(format!("%{pane}"));
+    Ok(())
+}
+
+/// Parse a window/pane component: `N`, `@N`, or `%N`.
+fn parse_cli_pane_target(target: &cmd::Target) -> io::Result<CliPaneTarget> {
+    let session = resolve_cli_session(target);
+    let mut out = CliPaneTarget {
+        session,
+        window: None,
+        window_id: None,
+        pane_id: None,
+    };
+    let Some(w) = target.window.as_deref() else {
+        return Ok(out);
+    };
+    if let Some(id) = w.strip_prefix('%') {
+        out.pane_id = Some(parse_stable_id(id, w, "pane")?);
+        return Ok(out);
+    }
+    if let Some(id) = w.strip_prefix('@') {
+        out.window_id = Some(parse_stable_id(id, w, "window")?);
+        return Ok(out);
+    }
+    out.window = Some(w.parse::<u8>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invalid window target '{w}' — use a window index (session:0), a window id (@N), a pane id (%N), or +1 / -1 from inside a pane; run `lrmux lsw`"
+            ),
+        )
+    })?);
+    Ok(out)
+}
+
+fn parse_stable_id(digits: &str, raw: &str, kind: &str) -> io::Result<u32> {
+    digits.parse::<u32>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {kind} id '{raw}'"),
+        )
+    })
+}
+
+fn require_stable_id_proto(proto: u16, target: &CliPaneTarget) -> io::Result<()> {
+    if target.wants_stable_id() && proto < proto::PROTO_PANE_IDS {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "server protocol {proto} cannot resolve @window or %pane ids; restart the lrmux server"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn identify_cli(stream: &mut crate::ipc::ConnStream) -> io::Result<u16> {
+    let msg = proto::encode_client(&ClientMsg::Identify {
+        rows: 24,
+        cols: 80,
+        attach: false,
+        auth_token: crate::config::effective_psk(),
+        env: Vec::new(),
+    });
+    proto::send(stream, &msg)?;
+    match proto::decode_server(stream) {
+        Ok(ServerMsg::IdentifyAck { proto, .. }) => Ok(proto),
+        Ok(ServerMsg::Error { msg }) => Err(io::Error::new(io::ErrorKind::PermissionDenied, msg)),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected IdentifyAck",
+        )),
+        Err(e) => Err(e),
     }
 }
 
@@ -2133,10 +2416,12 @@ fn cli_capture_window(
     capture: cmd::CaptureOpts,
     dest: CaptureDest<'_>,
 ) -> io::Result<()> {
-    let target = parse_cli_target(raw_target);
+    let mut target = parse_cli_target(raw_target);
     let server_name = resolve_cli_server(server_flag, target.server.as_deref())?;
-    let session = resolve_cli_session(&target);
-    let window = parse_window_index(&target.window)?;
+    rewrite_relative_pane_target(&server_name, &mut target)?;
+    let pane_target = parse_cli_pane_target(&target)?;
+    let session = pane_target.session.clone();
+    let window = pane_target.window;
     // `-s host:port` / three-part TCP targets connect over TCP.
     let tcp = if server_name.contains(':') && !local_server_exists(&server_name) {
         Some(server_name.as_str())
@@ -2148,6 +2433,8 @@ fn cli_capture_window(
         tcp,
         session.clone(),
         window,
+        pane_target.window_id,
+        pane_target.pane_id,
         format.as_u8(),
         colors,
         capture,
@@ -2193,31 +2480,19 @@ fn cli_send_keys(
     quiet: bool,
 ) -> io::Result<()> {
     let server = resolve_cli_server(server, target.server.as_deref())?;
-    let session = resolve_cli_session(target);
-    let window = parse_window_index(&target.window)?;
+    let mut target = target.clone();
+    rewrite_relative_pane_target(&server, &mut target)?;
+    let pane_target = parse_cli_pane_target(&target)?;
+    let session = pane_target.session.clone();
+    let window = pane_target.window;
     let mut stream = connect_to_server(&server)?;
-    let (rows, cols) = (24u16, 80u16);
-    let msg = proto::encode_client(&ClientMsg::Identify {
-        rows,
-        cols,
-        attach: false,
-        auth_token: crate::config::effective_psk(),
-        env: Vec::new(),
-    });
-    proto::send(&mut stream, &msg)?;
-    match proto::decode_server(&mut stream) {
-        Ok(ServerMsg::IdentifyAck { .. }) => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected IdentifyAck",
-            ));
-        }
-        Err(e) => return Err(e),
-    }
+    let proto = identify_cli(&mut stream)?;
+    require_stable_id_proto(proto, &pane_target)?;
     if !quiet {
         eprintln!(
-            "lrmux: send-keys: server={server} session={session:?} window={window:?} keys={:?} ({} bytes)",
+            "lrmux: send-keys: server={server} session={session:?} window={window:?} window_id={:?} pane_id={:?} keys={:?} ({} bytes)",
+            pane_target.window_id,
+            pane_target.pane_id,
             String::from_utf8_lossy(keys),
             keys.len()
         );
@@ -2226,6 +2501,8 @@ fn cli_send_keys(
         session,
         window,
         keys: keys.to_vec(),
+        window_id: pane_target.window_id,
+        pane_id: pane_target.pane_id,
     });
     proto::send(&mut stream, &msg)?;
     // Wait for the server's SendKeysAck — the command's exit code must
@@ -2273,36 +2550,26 @@ fn cli_send_event(
     quiet: bool,
 ) -> io::Result<()> {
     let server = resolve_cli_server(server, target.server.as_deref())?;
-    let session = resolve_cli_session(target);
-    let window = parse_window_index(&target.window)?;
+    let mut target = target.clone();
+    rewrite_relative_pane_target(&server, &mut target)?;
+    let pane_target = parse_cli_pane_target(&target)?;
+    let session = pane_target.session.clone();
+    let window = pane_target.window;
     let mut stream = connect_to_server(&server)?;
-    let msg = proto::encode_client(&ClientMsg::Identify {
-        rows: 24,
-        cols: 80,
-        attach: false,
-        auth_token: crate::config::effective_psk(),
-        env: Vec::new(),
-    });
-    proto::send(&mut stream, &msg)?;
-    match proto::decode_server(&mut stream) {
-        Ok(ServerMsg::IdentifyAck { .. }) => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected IdentifyAck",
-            ));
-        }
-        Err(e) => return Err(e),
-    }
+    let proto = identify_cli(&mut stream)?;
+    require_stable_id_proto(proto, &pane_target)?;
     if !quiet {
         eprintln!(
-            "lrmux: send-event: server={server} session={session:?} window={window:?} events={events:?}"
+            "lrmux: send-event: server={server} session={session:?} window={window:?} window_id={:?} pane_id={:?} events={events:?}",
+            pane_target.window_id, pane_target.pane_id
         );
     }
     let msg = proto::encode_client(&ClientMsg::SendEvent {
         session,
         window,
         events: events.to_vec(),
+        window_id: pane_target.window_id,
+        pane_id: pane_target.pane_id,
     });
     proto::send(&mut stream, &msg)?;
     stream.set_nonblocking(true)?;
@@ -2469,5 +2736,155 @@ mod tests {
         let parsed =
             cmd::parse_flags(&["-s".into(), "from-s".into(), "-t".into(), "from-t".into()]);
         assert_eq!(kill_server_name_from(&parsed).as_deref(), Some("from-s"));
+    }
+
+    #[test]
+    fn cli_pane_target_keeps_stable_ids() {
+        let t = cmd::Target::parse("%62");
+        let parsed = parse_cli_pane_target(&t).unwrap();
+        assert_eq!(parsed.pane_id, Some(62));
+        assert_eq!(parsed.window, None);
+        assert_eq!(parsed.window_id, None);
+
+        let t = cmd::Target::parse("sess:@300");
+        let parsed = parse_cli_pane_target(&t).unwrap();
+        assert_eq!(parsed.session.as_deref(), Some("sess"));
+        assert_eq!(parsed.window_id, Some(300));
+        assert_eq!(parsed.window, None);
+
+        let t = cmd::Target::parse("sess:2");
+        let parsed = parse_cli_pane_target(&t).unwrap();
+        assert_eq!(parsed.window, Some(2));
+        assert_eq!(parsed.window_id, None);
+
+        let t = cmd::Target::parse("+1");
+        assert_eq!(t.window.as_deref(), Some("+1"));
+        assert_eq!(cmd::relative_pane_offset("+1"), Some(1));
+    }
+
+    fn sample_relative_tree() -> Vec<proto::WindowTreeSession> {
+        vec![proto::WindowTreeSession {
+            id: 3,
+            name: "work".into(),
+            windows: vec![
+                proto::WindowTreeWindow {
+                    id: 4,
+                    index: 0,
+                    name: "zsh".into(),
+                    cols: 80,
+                    rows: 24,
+                    zoomed: false,
+                    activity: false,
+                    viewed: true,
+                    panes: vec![
+                        proto::WindowTreePane {
+                            id: 7,
+                            index: 0,
+                            cols: 40,
+                            rows: 24,
+                            active: true,
+                            exited: false,
+                            command: "zsh".into(),
+                        },
+                        proto::WindowTreePane {
+                            id: 8,
+                            index: 1,
+                            cols: 40,
+                            rows: 24,
+                            active: false,
+                            exited: false,
+                            command: "vim".into(),
+                        },
+                    ],
+                },
+                proto::WindowTreeWindow {
+                    id: 5,
+                    index: 1,
+                    name: "ssh".into(),
+                    cols: 80,
+                    rows: 24,
+                    zoomed: false,
+                    activity: false,
+                    viewed: false,
+                    panes: vec![proto::WindowTreePane {
+                        id: 9,
+                        index: 0,
+                        cols: 80,
+                        rows: 24,
+                        active: true,
+                        exited: false,
+                        command: "ssh".into(),
+                    }],
+                },
+            ],
+        }]
+    }
+
+    #[test]
+    fn relative_target_steps_panes_in_lsw_order() {
+        let tree = sample_relative_tree();
+        // Split: +1 from the first pane is the sibling, not the next tab.
+        assert_eq!(
+            neighbor_pane(&tree, 7, Some("$3"), 1).unwrap(),
+            ("$3".into(), 8)
+        );
+        // Then the next window.
+        assert_eq!(
+            neighbor_pane(&tree, 8, Some("work"), 1).unwrap(),
+            ("$3".into(), 9)
+        );
+        assert_eq!(neighbor_pane(&tree, 9, None, -1).unwrap(), ("$3".into(), 8));
+        let end = neighbor_pane(&tree, 9, Some("$3"), 1).unwrap_err();
+        assert!(end.to_string().contains("no pane after %9"), "{end}");
+        let start = neighbor_pane(&tree, 7, Some("$3"), -1).unwrap_err();
+        assert!(start.to_string().contains("no pane before %7"), "{start}");
+        let zero = neighbor_pane(&tree, 7, Some("$3"), 0).unwrap_err();
+        assert!(zero.to_string().contains("+0"), "{zero}");
+        let missing = neighbor_pane(&tree, 99, Some("$3"), 1).unwrap_err();
+        assert!(missing.to_string().contains("caller pane %99"), "{missing}");
+    }
+
+    #[test]
+    fn window_tree_lists_split_panes_and_stable_ids() {
+        let tree = vec![proto::WindowTreeSession {
+            id: 1,
+            name: "lrmux".into(),
+            windows: vec![proto::WindowTreeWindow {
+                id: 4,
+                index: 0,
+                name: "zsh".into(),
+                cols: 120,
+                rows: 40,
+                zoomed: false,
+                activity: false,
+                viewed: true,
+                panes: vec![
+                    proto::WindowTreePane {
+                        id: 7,
+                        index: 0,
+                        cols: 60,
+                        rows: 40,
+                        active: true,
+                        exited: false,
+                        command: "zsh".into(),
+                    },
+                    proto::WindowTreePane {
+                        id: 8,
+                        index: 1,
+                        cols: 60,
+                        rows: 40,
+                        active: false,
+                        exited: false,
+                        command: "vim".into(),
+                    },
+                ],
+            }],
+        }];
+        let text = format_window_tree(&tree);
+        assert!(text.contains("$1  lrmux"));
+        assert!(text.contains("@4  pos 0  zsh"));
+        assert!(text.contains("%7  zsh"));
+        assert!(text.contains("%8  vim"));
+        assert!(text.contains("active"));
     }
 }
